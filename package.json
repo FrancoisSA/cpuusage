@@ -1,0 +1,12 @@
+{
+  "name": "cpu-monitor",
+  "version": "1.0.0",
+  "description": "macOS CPU monitor in the menubar",
+  "main": "main.js",
+  "scripts": {
+    "start": "electron ."
+  },
+  "devDependencies": {
+    "electron": "^28.0.0"
+  }
+}
