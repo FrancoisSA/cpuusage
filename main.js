@@ -1,4 +1,4 @@
-const { app, Tray, Menu, nativeImage, shell, systemPreferences } = require('electron');
+const { app, Tray, Menu, nativeImage, shell, systemPreferences, Notification } = require('electron');
 const os = require('os');
 const fs = require('fs');
 const path = require('path');
@@ -79,7 +79,8 @@ function ensureScheduleFile() {
           ramThreshold: null,
           cycleRules: [],
           schedules: [],
-          timemachinePurge: null
+          timemachinePurge: null,
+          timemachineAlert: null
         }, null, 2));
       }
     } catch (err) {
@@ -99,9 +100,10 @@ function loadConfig() {
       schedules:        Array.isArray(raw.schedules) ? raw.schedules : [],
       cycleRules:       Array.isArray(raw.cycleRules) ? raw.cycleRules : [],
       timemachinePurge: raw.timemachinePurge ?? null,
+      timemachineAlert: raw.timemachineAlert ?? null,
     };
   } catch {
-    return { intervalSeconds: 30, ramThreshold: null, cpuThreshold: null, schedules: [], cycleRules: [], timemachinePurge: null };
+    return { intervalSeconds: 30, ramThreshold: null, cpuThreshold: null, schedules: [], cycleRules: [], timemachinePurge: null, timemachineAlert: null };
   }
 }
 
@@ -306,6 +308,104 @@ function runTimemachinePurge(cfg) {
   }
 }
 
+// ── Alerte : sauvegarde Time Machine trop ancienne ────────────────────────────
+//
+// On lit la dernière date de sauvegarde RÉUSSIE dans le plist système
+// /Library/Preferences/com.apple.TimeMachine.plist (lisible sans root).
+// IMPORTANT : on ne se fie qu'aux clés `SnapshotDates` (sauvegardes destination
+// abouties). On ignore volontairement `StableLocalSnapshotDate` /
+// `ReferenceLocalSnapshotDate` (snapshots APFS LOCAUX, créés même disque de
+// sauvegarde débranché → masqueraient une sauvegarde en retard) et `AttemptDates`
+// (inclut les tentatives échouées).
+
+const TM_CHECK_THROTTLE_MS = 30 * 60 * 1000; // relit le plist au plus toutes les 30 min
+let tmBackupCache = { checkedAt: 0, lastBackup: null }; // lastBackup : Date | null
+let tmAlertNotifiedDay = null;                          // évite de re-notifier plusieurs fois par jour
+
+/**
+ * Extrait la date de la dernière sauvegarde Time Machine réussie.
+ * @returns {Date|null} date la plus récente parmi toutes les destinations, ou null
+ */
+function readLastTimemachineBackup() {
+  try {
+    const out = execSync(
+      'defaults read /Library/Preferences/com.apple.TimeMachine 2>/dev/null',
+      { timeout: 3000, maxBuffer: 8 * 1024 * 1024 }
+    ).toString();
+
+    let latest = null;
+    // N'inspecte QUE le contenu des blocs `SnapshotDates = ( ... )`.
+    const blockRe = /SnapshotDates\s*=\s*\(([^)]*)\)/g;
+    const dateRe = /(\d{4})-(\d{2})-(\d{2}) (\d{2}):(\d{2}):(\d{2}) ([+-]\d{2})(\d{2})/g;
+    let block;
+    while ((block = blockRe.exec(out)) !== null) {
+      let d;
+      while ((d = dateRe.exec(block[1])) !== null) {
+        const iso = `${d[1]}-${d[2]}-${d[3]}T${d[4]}:${d[5]}:${d[6]}${d[7]}:${d[8]}`;
+        const parsed = new Date(iso);
+        if (!isNaN(parsed) && (!latest || parsed > latest)) latest = parsed;
+      }
+      dateRe.lastIndex = 0;
+    }
+    return latest;
+  } catch (err) {
+    console.error('[tmalert] Lecture de la dernière sauvegarde impossible: ' + err.message);
+    return null;
+  }
+}
+
+/** Met à jour le cache (throttlé, car `defaults read` coûte cher) et le retourne */
+function refreshTimemachineBackup() {
+  const now = Date.now();
+  if (tmBackupCache.checkedAt === 0 || now - tmBackupCache.checkedAt >= TM_CHECK_THROTTLE_MS) {
+    tmBackupCache = { checkedAt: now, lastBackup: readLastTimemachineBackup() };
+  }
+  return tmBackupCache.lastBackup;
+}
+
+/** Formatte l'ancienneté d'une date en « 12 min » / « 5 h » / « 3 j » */
+function formatBackupAge(date) {
+  const min = Math.floor((Date.now() - date.getTime()) / 60000);
+  if (min < 60) return `${min} min`;
+  const h = Math.floor(min / 60);
+  if (h < 24) return `${h} h`;
+  return `${Math.floor(h / 24)} j`;
+}
+
+/** Notifie une fois par jour si la dernière sauvegarde dépasse le seuil configuré */
+function runTimemachineAlert(cfg) {
+  if (!cfg || cfg.enabled !== true) return;
+
+  const maxAgeDays = Number(cfg.maxAgeDays) > 0 ? Number(cfg.maxAgeDays) : 2;
+  const last = refreshTimemachineBackup();
+  const stale = !last || (Date.now() - last.getTime()) > maxAgeDays * 86400000;
+  if (!stale) return;
+
+  const today = new Date().toDateString();
+  if (tmAlertNotifiedDay === today) return; // déjà notifié aujourd'hui
+  tmAlertNotifiedDay = today;
+
+  const body = last
+    ? `Dernière sauvegarde il y a ${formatBackupAge(last)} (seuil : ${maxAgeDays} j). Vérifie ta destination Time Machine.`
+    : `Aucune sauvegarde Time Machine détectée. Vérifie ta configuration.`;
+
+  if (Notification.isSupported()) {
+    new Notification({ title: '⚠️ Time Machine en retard', body }).show();
+  } else {
+    console.error('[tmalert] ' + body);
+  }
+}
+
+/** Ligne de statut pour le menu (null si l'alerte est désactivée) */
+function timemachineStatusLabel(cfg) {
+  if (!cfg || cfg.enabled !== true) return null;
+  const maxAgeDays = Number(cfg.maxAgeDays) > 0 ? Number(cfg.maxAgeDays) : 2;
+  const last = tmBackupCache.lastBackup; // valeur en cache (rafraîchie par le scheduler)
+  if (!last) return '  ⚠️ Time Machine : aucune sauvegarde détectée';
+  const stale = (Date.now() - last.getTime()) > maxAgeDays * 86400000;
+  return `  ${stale ? '⚠️' : '✅'} Time Machine : dernière il y a ${formatBackupAge(last)}`;
+}
+
 // ── Tick principal ────────────────────────────────────────────────────────────
 
 let schedulerTimer = null;
@@ -324,10 +424,12 @@ function startScheduler() {
     runCpuThreshold(fresh.cpuThreshold);
     runRamThreshold(fresh.ramThreshold);
     runTimemachinePurge(fresh.timemachinePurge);
+    runTimemachineAlert(fresh.timemachineAlert);
   }, interval);
 
   // Tick immédiat
   runTimeScheduler(cfg.schedules);
+  runTimemachineAlert(cfg.timemachineAlert); // renseigne le cache dès le démarrage
 }
 
 // ── Résumé pour le menu ───────────────────────────────────────────────────────
@@ -509,6 +611,11 @@ function updateMenu(topCpu, topMem, cpuPct, memPct) {
 
   const scheduleLines = nextEventsLabel().map(l => ({ label: l, enabled: false }));
 
+  const tmStatus = timemachineStatusLabel(loadConfig().timemachineAlert);
+  const tmItems = tmStatus
+    ? [{ type: 'separator' }, { label: tmStatus, enabled: false }]
+    : [];
+
   const menu = Menu.buildFromTemplate([
     { label: `CPU: ${cpuPct}%   RAM: ${memPct}%`, enabled: false },
     { type: 'separator' },
@@ -521,6 +628,7 @@ function updateMenu(topCpu, topMem, cpuPct, memPct) {
     { label: 'Horaires programmés', enabled: false },
     ...scheduleLines,
     { label: '  Modifier les horaires…', click: () => spawn('open', [getSchedulePath()]) },
+    ...tmItems,
     { type: 'separator' },
     { label: 'Purger les snapshots Time Machine (Touch ID)…', click: () => {
         const { timemachinePurge } = loadConfig();

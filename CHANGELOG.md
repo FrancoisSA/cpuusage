@@ -4,6 +4,23 @@ Toutes les modifications notables de CPU Monitor sont consignées ici.
 Format basé sur [Keep a Changelog](https://keepachangelog.com/fr/1.0.0/),
 versionnage [SemVer](https://semver.org/lang/fr/).
 
+## [1.2.0] - 2026-08-05
+
+### Ajouté
+- **Alerte de sauvegarde Time Machine en retard** : notification native macOS
+  si aucune sauvegarde destination réussie n'a eu lieu depuis plus de N jours
+  (défaut : 2). Notification limitée à une fois par jour.
+- Ligne de statut dans le menu : `✅ / ⚠️ Time Machine : dernière il y a X`.
+- Nouveau bloc de configuration `timemachineAlert` (`enabled`, `maxAgeDays`).
+
+### Détails techniques
+- La dernière sauvegarde est lue dans `SnapshotDates` du plist système
+  `/Library/Preferences/com.apple.TimeMachine.plist` (lecture seule, sans root).
+- Les champs `StableLocalSnapshotDate` / `ReferenceLocalSnapshotDate`
+  (snapshots APFS **locaux**) et `AttemptDates` (tentatives échouées) sont
+  **ignorés** : sinon un disque de sauvegarde débranché passerait inaperçu.
+- Lecture throttlée à une fois toutes les 30 minutes, résultat mis en cache.
+
 ## [1.1.0] - 2026-08-05
 
 ### Ajouté

@@ -22,5 +22,9 @@
     "time": "13:00",
     "reclaimBytes": 100000000000,
     "urgency": 4
+  },
+  "timemachineAlert": {
+    "enabled": true,
+    "maxAgeDays": 2
   }
 }
