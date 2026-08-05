@@ -11,3 +11,6 @@ icon.iconset/
 
 # Logs
 *.log
+
+# Symlink personnel vers les instructions partagées (hors repo)
+CLAUDE.md
