@@ -1,0 +1,26 @@
+{
+  "intervalSeconds": 30,
+  "cpuThreshold": {
+    "pct": 80,
+    "app": "Insync",
+    "restartAfterMinutes": 5
+  },
+  "ramThreshold": {
+    "mb": 1000,
+    "app": "Insync",
+    "restartAfterMinutes": 10
+  },
+  "cycleRules": [
+    { "app": "Insync", "everyMinutes": 60, "restartAfterMinutes": 2 }
+  ],
+  "schedules": [
+    { "app": "Insync", "action": "open",  "time": "08:00" },
+    { "app": "Insync", "action": "close", "time": "22:00" }
+  ],
+  "timemachinePurge": {
+    "enabled": true,
+    "time": "13:00",
+    "reclaimBytes": 100000000000,
+    "urgency": 4
+  }
+}

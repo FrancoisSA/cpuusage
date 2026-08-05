@@ -1,9 +1,378 @@
-const { app, Tray, Menu, nativeImage } = require('electron');
+const { app, Tray, Menu, nativeImage, shell, systemPreferences } = require('electron');
 const os = require('os');
-const { execSync } = require('child_process');
+const fs = require('fs');
+const path = require('path');
+const { execSync, spawn } = require('child_process');
+const zlib = require('zlib');
+
+// CRC32 table for PNG chunk checksums
+const crcTable = new Uint32Array(256);
+for (let n = 0; n < 256; n++) {
+  let c = n;
+  for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+  crcTable[n] = c;
+}
+function crc32(buf) {
+  let crc = -1;
+  for (let i = 0; i < buf.length; i++) crc = crcTable[(crc ^ buf[i]) & 0xff] ^ (crc >>> 8);
+  return (crc ^ -1) >>> 0;
+}
+function pngChunk(type, data) {
+  const typeBytes = Buffer.from(type, 'ascii');
+  const len = Buffer.alloc(4); len.writeUInt32BE(data.length);
+  const crcVal = Buffer.alloc(4); crcVal.writeUInt32BE(crc32(Buffer.concat([typeBytes, data])));
+  return Buffer.concat([len, typeBytes, data, crcVal]);
+}
+function createPNG(size, pixelFn) {
+  const raw = Buffer.alloc(size * (1 + size * 4));
+  for (let y = 0; y < size; y++) {
+    raw[y * (1 + size * 4)] = 0;
+    for (let x = 0; x < size; x++) {
+      const [r, g, b, a] = pixelFn(x, y);
+      const i = y * (1 + size * 4) + 1 + x * 4;
+      raw[i] = r; raw[i+1] = g; raw[i+2] = b; raw[i+3] = a;
+    }
+  }
+  const ihdrData = Buffer.alloc(13);
+  ihdrData.writeUInt32BE(size, 0); ihdrData.writeUInt32BE(size, 4);
+  ihdrData[8] = 8; ihdrData[9] = 6;
+  return Buffer.concat([
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]),
+    pngChunk('IHDR', ihdrData),
+    pngChunk('IDAT', zlib.deflateSync(raw)),
+    pngChunk('IEND', Buffer.alloc(0))
+  ]);
+}
 
 let tray = null;
 let previousCpuInfo = null;
+
+// ── Scheduler ────────────────────────────────────────────────────────────────
+
+// En mode packagé, __dirname pointe dans le bundle .app (lecture seule).
+// On utilise userData (~/Library/Application Support/cpu-monitor) pour le fichier
+// de config modifiable, et on y copie le schedule.json source au premier démarrage.
+// IMPORTANT : app.getPath('userData') ne peut être appelé qu'après app.whenReady(),
+// donc SCHEDULE_PATH est résolu paresseusement au premier appel.
+const SCHEDULE_SOURCE = path.join(__dirname, 'schedule.json');
+let SCHEDULE_PATH = null;
+
+function getSchedulePath() {
+  if (!SCHEDULE_PATH) {
+    SCHEDULE_PATH = path.join(app.getPath('userData'), 'schedule.json');
+  }
+  return SCHEDULE_PATH;
+}
+
+function ensureScheduleFile() {
+  const dest = getSchedulePath();
+  if (!fs.existsSync(dest)) {
+    try {
+      fs.mkdirSync(path.dirname(dest), { recursive: true });
+      if (fs.existsSync(SCHEDULE_SOURCE)) {
+        fs.copyFileSync(SCHEDULE_SOURCE, dest);
+      } else {
+        // Aucun fichier source : créer un fichier par défaut
+        fs.writeFileSync(dest, JSON.stringify({
+          intervalSeconds: 30,
+          cpuThreshold: null,
+          ramThreshold: null,
+          cycleRules: [],
+          schedules: [],
+          timemachinePurge: null
+        }, null, 2));
+      }
+    } catch (err) {
+      console.error('[scheduler] Impossible de créer schedule.json:', err.message);
+    }
+  }
+}
+
+/** Charge la config depuis schedule.json ; retourne des valeurs par défaut en cas d'erreur */
+function loadConfig() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(getSchedulePath(), 'utf8'));
+    return {
+      intervalSeconds:  raw.intervalSeconds  ?? 30,
+      ramThreshold:     raw.ramThreshold     ?? null,
+      cpuThreshold:     raw.cpuThreshold     ?? null,
+      schedules:        Array.isArray(raw.schedules) ? raw.schedules : [],
+      cycleRules:       Array.isArray(raw.cycleRules) ? raw.cycleRules : [],
+      timemachinePurge: raw.timemachinePurge ?? null,
+    };
+  } catch {
+    return { intervalSeconds: 30, ramThreshold: null, cpuThreshold: null, schedules: [], cycleRules: [], timemachinePurge: null };
+  }
+}
+
+/** "HH:MM" de l'instant présent */
+function currentHHMM() {
+  const now = new Date();
+  return `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+}
+
+// ── Horaires fixes ────────────────────────────────────────────────────────────
+
+const firedToday = new Set();
+
+function runTimeScheduler(schedules) {
+  const hhmm = currentHHMM();
+  const today = new Date().toDateString();
+
+  // Réinitialise le journal à minuit
+  if (runTimeScheduler._lastDay !== today) {
+    firedToday.clear();
+    runTimeScheduler._lastDay = today;
+  }
+
+  for (const rule of schedules) {
+    if (!rule.app || !rule.action || !rule.time) continue;
+    const key = `${today}|${rule.time}|${rule.app}|${rule.action}`;
+    if (rule.time === hhmm && !firedToday.has(key)) {
+      firedToday.add(key);
+      if (rule.action === 'open')  spawn('open',  ['-a', rule.app]);
+      if (rule.action === 'close') spawn('pkill', ['-x', rule.app]);
+    }
+  }
+}
+
+// ── Règles cycliques (toutes les N minutes) ───────────────────────────────────
+
+// Suivi : appName -> timestamp du dernier kill
+const cycleLastKill = new Map();
+
+function runCycleRules(cycleRules) {
+  const now = Date.now();
+  for (const rule of cycleRules) {
+    const { app, everyMinutes = 60, restartAfterMinutes = 2 } = rule;
+    if (!app || !everyMinutes) continue;
+
+    const lastKill = cycleLastKill.get(app) ?? 0;
+    const elapsed = (now - lastKill) / 60000; // en minutes
+
+    if (elapsed >= everyMinutes) {
+      cycleLastKill.set(app, now);
+      spawn('pkill', ['-x', app]);
+      setTimeout(() => spawn('open', ['-a', app]), restartAfterMinutes * 60 * 1000);
+    }
+  }
+}
+
+// ── Seuil CPU ─────────────────────────────────────────────────────────────────
+
+let cpuThresholdState = 'watching';
+
+function getAppCpuPct(appName) {
+  try {
+    const out = execSync(
+      `ps -A -o %cpu=,comm= | grep -i "${appName}" | grep -v grep`,
+      { timeout: 900 }
+    ).toString().trim();
+    return out.split('\n').reduce((sum, line) => {
+      const m = line.trim().match(/^([\d.,]+)/);
+      return sum + (m ? parseFloat(m[1].replace(',', '.')) : 0);
+    }, 0);
+  } catch {
+    return 0;
+  }
+}
+
+function runCpuThreshold(cfg) {
+  if (!cfg) return;
+
+  const { pct, app, restartAfterMinutes = 5 } = cfg;
+  if (!app || !pct) return;
+
+  const usedPct = getAppCpuPct(app);
+
+  if (cpuThresholdState === 'watching' && usedPct >= pct) {
+    cpuThresholdState = 'triggered';
+    spawn('pkill', ['-x', app]);
+
+    setTimeout(() => {
+      spawn('open', ['-a', app]);
+      cpuThresholdState = 'restarting';
+    }, restartAfterMinutes * 60 * 1000);
+
+  } else if (cpuThresholdState === 'restarting' && usedPct < pct) {
+    cpuThresholdState = 'watching';
+  }
+}
+
+// ── Seuil RAM ─────────────────────────────────────────────────────────────────
+
+// États possibles : 'watching' | 'triggered' | 'restarting'
+let ramThresholdState = 'watching';
+
+function runRamThreshold(cfg) {
+  if (!cfg) return;
+
+  const { mb, app, restartAfterMinutes = 10 } = cfg;
+  if (!app || !mb) return;
+
+  const usedMB = getMemoryUsedMB();
+
+  if (ramThresholdState === 'watching' && usedMB >= mb) {
+    // Seuil dépassé : stopper l'app et programmer le redémarrage
+    ramThresholdState = 'triggered';
+    spawn('pkill', ['-x', app]);
+
+    setTimeout(() => {
+      spawn('open', ['-a', app]);
+      // Repasse en veille seulement quand la RAM est redescendue (vérifié au prochain tick)
+      ramThresholdState = 'restarting';
+    }, restartAfterMinutes * 60 * 1000);
+
+  } else if (ramThresholdState === 'restarting' && usedMB < mb) {
+    // RAM redescendue après redémarrage : on surveille à nouveau
+    ramThresholdState = 'watching';
+  }
+}
+
+// ── Purge des snapshots locaux Time Machine ───────────────────────────────────
+//
+// `tmutil thinlocalsnapshots` exige les droits root. On ne peut PAS taper de mot
+// de passe depuis une app menubar (pas de TTY), donc deux mécanismes se combinent :
+//   1. Une règle sudoers dédiée (NOPASSWD) limitée AU SEUL sous-verbe
+//      « tmutil thinlocalsnapshots » — cf. /etc/sudoers.d/cpumonitor-tmpurge.
+//   2. Un prompt Touch ID (systemPreferences.promptTouchID) qui confirme la
+//      présence de l'utilisateur avant chaque purge.
+// La commande est FIGÉE ici (jamais lue telle quelle depuis le JSON) pour qu'un
+// schedule.json altéré ne puisse pas détourner le NOPASSWD vers autre chose.
+
+let purgeState = 'idle';        // 'idle' | 'prompting' | 'running' : évite prompts/exécutions concurrents
+let purgeFiredDay = null;       // jour (toDateString) de la dernière purge planifiée déclenchée
+
+/**
+ * Purge les snapshots locaux Time Machine après authentification Touch ID.
+ * @param {number} reclaimBytes  Octets à tenter de libérer (défaut 100 Go)
+ * @param {number} urgency       Niveau d'urgence 1–4 (4 = le plus agressif)
+ * @returns {Promise<void>}
+ * @throws  jamais — les erreurs sont loguées et propagées via le code de sortie
+ */
+async function purgeTimemachineSnapshots(reclaimBytes = 100000000000, urgency = 4) {
+  if (purgeState !== 'idle') return; // un prompt ou une purge est déjà en cours
+
+  // On verrouille dès maintenant : sinon un second clic pendant l'attente Touch ID
+  // (le prompt est asynchrone) empilerait un deuxième dialogue.
+  purgeState = 'prompting';
+
+  // Gate Touch ID : on ne poursuit que si l'utilisateur s'authentifie.
+  try {
+    if (systemPreferences.canPromptTouchID && systemPreferences.canPromptTouchID()) {
+      await systemPreferences.promptTouchID('purger les snapshots locaux Time Machine');
+    } else {
+      throw new Error('Touch ID indisponible sur cette machine');
+    }
+  } catch (err) {
+    purgeState = 'idle';
+    console.error('[tmpurge] Authentification Touch ID refusée ou impossible: ' + err.message);
+    return;
+  }
+
+  // Assainissement : on n'accepte que des valeurs numériques attendues.
+  const bytes = Number.isInteger(reclaimBytes) && reclaimBytes > 0 ? String(reclaimBytes) : '100000000000';
+  const level = [1, 2, 3, 4].includes(urgency) ? String(urgency) : '4';
+
+  purgeState = 'running';
+  const child = spawn('/usr/bin/sudo',
+    ['-n', '/usr/bin/tmutil', 'thinlocalsnapshots', '/', bytes, level]);
+
+  let stderr = '';
+  child.stderr.on('data', d => { stderr += d.toString(); });
+  child.on('error', (err) => {
+    purgeState = 'idle';
+    console.error('[tmpurge] Impossible de lancer sudo: ' + err.message);
+  });
+  child.on('close', (code) => {
+    purgeState = 'idle';
+    if (code !== 0) {
+      console.error(`[tmpurge] Échec (code ${code}): ${stderr.trim() || 'sudoers non configuré ?'}`);
+    }
+  });
+}
+
+/** Déclenche la purge planifiée une seule fois par jour à l'heure configurée */
+function runTimemachinePurge(cfg) {
+  if (!cfg || cfg.enabled !== true) return;
+
+  const { time, reclaimBytes, urgency } = cfg;
+  if (!/^\d{2}:\d{2}$/.test(time || '')) return;
+
+  const today = new Date().toDateString();
+  if (time === currentHHMM() && purgeFiredDay !== today && purgeState === 'idle') {
+    purgeFiredDay = today; // marque avant l'appel async pour éviter un double-déclenchement
+    purgeTimemachineSnapshots(reclaimBytes, urgency);
+  }
+}
+
+// ── Tick principal ────────────────────────────────────────────────────────────
+
+let schedulerTimer = null;
+
+/** Démarre (ou redémarre) le scheduler avec l'intervalle lu dans la config */
+function startScheduler() {
+  if (schedulerTimer) clearInterval(schedulerTimer);
+
+  const cfg = loadConfig();
+  const interval = Math.max(10, cfg.intervalSeconds) * 1000;
+
+  schedulerTimer = setInterval(() => {
+    const fresh = loadConfig();
+    runTimeScheduler(fresh.schedules);
+    runCycleRules(fresh.cycleRules);
+    runCpuThreshold(fresh.cpuThreshold);
+    runRamThreshold(fresh.ramThreshold);
+    runTimemachinePurge(fresh.timemachinePurge);
+  }, interval);
+
+  // Tick immédiat
+  runTimeScheduler(cfg.schedules);
+}
+
+// ── Résumé pour le menu ───────────────────────────────────────────────────────
+
+function nextEventsLabel() {
+  const { schedules, ramThreshold, cpuThreshold, cycleRules, intervalSeconds, timemachinePurge } = loadConfig();
+  const lines = [];
+
+  if (timemachinePurge?.enabled && timemachinePurge?.time) {
+    const gb = Math.round((timemachinePurge.reclaimBytes ?? 100000000000) / 1e9);
+    lines.push(`  🧹 ${timemachinePurge.time}  purge snapshots TM (~${gb} Go, Touch ID)`);
+  }
+
+  for (const rule of cycleRules) {
+    if (!rule.app || !rule.everyMinutes) continue;
+    const lastKill = cycleLastKill.get(rule.app) ?? 0;
+    const nextInMin = Math.max(0, Math.round(rule.everyMinutes - (Date.now() - lastKill) / 60000));
+    lines.push(`  ↺ ${rule.app} toutes les ${rule.everyMinutes} min (prochain : ${nextInMin} min)`);
+  }
+
+  if (cpuThreshold?.app && cpuThreshold?.pct) {
+    const stateLabel = { watching: '👁 surveillance', triggered: '⏹ stoppée', restarting: '⏳ redémarrage' }[cpuThresholdState] ?? '';
+    lines.push(`  CPU > ${cpuThreshold.pct}% → relance ${cpuThreshold.app} (${stateLabel})`);
+  }
+
+  if (ramThreshold?.app && ramThreshold?.mb) {
+    const stateLabel = { watching: '👁 surveillance', triggered: '⏹ stoppée', restarting: '⏳ redémarrage' }[ramThresholdState] ?? '';
+    lines.push(`  RAM > ${ramThreshold.mb} MB → relance ${ramThreshold.app} (${stateLabel})`);
+  }
+
+  if (!schedules.length && !lines.length) return [`  Aucune règle définie`, `  Intervalle : ${intervalSeconds}s`];
+
+  const hhmm = currentHHMM();
+  const sorted = [...schedules]
+    .filter(r => r.app && r.action && r.time)
+    .sort((a, b) => {
+      const af = a.time >= hhmm ? a.time : '99:' + a.time;
+      const bf = b.time >= hhmm ? b.time : '99:' + b.time;
+      return af.localeCompare(bf);
+    })
+    .slice(0, 3)
+    .map(r => `  ${r.time}  ${r.action === 'open' ? '▶' : '■'}  ${r.app}`);
+
+  return [...lines, ...sorted, `  Intervalle : ${intervalSeconds}s`];
+}
 
 function getCpuLoad() {
   const cpus = os.cpus();
@@ -52,45 +421,116 @@ function getColor(load) {
   return '#FF2222';
 }
 
-function createCircleIcon(load) {
-  const color = getColor(load);
-  const size = 22;
-  const r = size / 2 - 2;
-  const cx = size / 2;
-  const cy = size / 2;
-
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}">
-    <circle cx="${cx}" cy="${cy}" r="${r}" fill="${color}"/>
-  </svg>`;
-
-  return nativeImage.createFromDataURL(
-    `data:image/svg+xml;base64,${Buffer.from(svg).toString('base64')}`
-  );
+function getMemoryLoad() {
+  return (os.totalmem() - os.freemem()) / os.totalmem();
 }
 
-function getTopProcess() {
+function getMemoryUsedMB() {
+  return Math.round((os.totalmem() - os.freemem()) / 1024 / 1024);
+}
+
+function colorToRgb(hex) {
+  return [parseInt(hex.slice(1,3),16), parseInt(hex.slice(3,5),16), parseInt(hex.slice(5,7),16)];
+}
+
+function createBarsIcon(cpuLoad, memLoad) {
+  const size = 22;
+  const barH = 16; // inner fill height (y 3–18)
+  const cpuFill = Math.round(cpuLoad * barH);
+  const memFill = Math.round(memLoad * barH);
+  const [cr, cg, cb] = colorToRgb(getColor(cpuLoad));
+  const [mr, mg, mb] = colorToRgb(getColor(memLoad));
+  const border = [160, 160, 160, 200];
+  const bg     = [60, 60, 60, 80];
+  const empty  = [0, 0, 0, 0];
+
+  // CPU bar:  x 3–9,  RAM bar: x 12–18,  both y 2–19
+  const buf = createPNG(size, (x, y) => {
+    const inCpu = x >= 3  && x <= 9  && y >= 2 && y <= 19;
+    const inMem = x >= 12 && x <= 18 && y >= 2 && y <= 19;
+
+    if (inCpu) {
+      if (x === 3 || x === 9 || y === 2 || y === 19) return border;
+      return y >= (19 - cpuFill) ? [cr, cg, cb, 255] : bg;
+    }
+    if (inMem) {
+      if (x === 12 || x === 18 || y === 2 || y === 19) return border;
+      return y >= (19 - memFill) ? [mr, mg, mb, 255] : bg;
+    }
+    return empty;
+  });
+  return nativeImage.createFromBuffer(buf);
+}
+
+function basename(path) {
+  return path.split('/').pop();
+}
+
+function getTopCpuProcesses() {
   try {
-    // Returns: "cpu_pct process_name" for the top CPU consumer (excluding idle/kernel)
     const out = execSync(
-      "ps -A -o %cpu,ucomm | sort -rn | grep -v '^\\s*0\\.0' | head -1",
+      "ps -A -o %cpu=,comm= | sort -rn | head -6",
       { timeout: 900 }
     ).toString().trim();
-    const parts = out.split(/\s+/);
-    const pct = parseFloat(parts[0]);
-    const name = parts.slice(1).join(' ');
-    return { name, pct };
+    return out.split('\n').map(line => {
+      const match = line.trim().match(/^([\d.,]+)\s+(.+\S)/);
+      if (!match) return null;
+      const pct = parseFloat(match[1].replace(',', '.'));
+      return pct > 0 ? { name: basename(match[2]), pct } : null;
+    }).filter(Boolean).slice(0, 3);
   } catch {
-    return { name: '—', pct: 0 };
+    return [];
   }
 }
 
-function updateMenu(topProc) {
-  const label = topProc.name
-    ? `Top: ${topProc.name}  (${topProc.pct.toFixed(1)}%)`
-    : 'Top process: —';
+function getTopMemProcesses() {
+  try {
+    const out = execSync(
+      "ps -A -o rss=,comm= | sort -rn | head -3",
+      { timeout: 900 }
+    ).toString().trim();
+    return out.split('\n').map(line => {
+      const match = line.trim().match(/^(\d+)\s+(.+\S)/);
+      return match ? { name: basename(match[2]), mb: Math.round(parseInt(match[1]) / 1024) } : null;
+    }).filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
+function updateMenu(topCpu, topMem, cpuPct, memPct) {
+  const cpuItems = topCpu.length
+    ? topCpu.map((p, i) => ({ label: `  ${i + 1}. ${p.name}  (${p.pct.toFixed(1)}%)`, enabled: false }))
+    : [{ label: '  —', enabled: false }];
+
+  const memItems = topMem.length
+    ? topMem.map((p, i) => ({ label: `  ${i + 1}. ${p.name}  (${p.mb} MB)`, enabled: false }))
+    : [{ label: '  —', enabled: false }];
+
+  const scheduleLines = nextEventsLabel().map(l => ({ label: l, enabled: false }));
 
   const menu = Menu.buildFromTemplate([
-    { label, enabled: false },
+    { label: `CPU: ${cpuPct}%   RAM: ${memPct}%`, enabled: false },
+    { type: 'separator' },
+    { label: 'Top CPU', enabled: false },
+    ...cpuItems,
+    { type: 'separator' },
+    { label: 'Top RAM', enabled: false },
+    ...memItems,
+    { type: 'separator' },
+    { label: 'Horaires programmés', enabled: false },
+    ...scheduleLines,
+    { label: '  Modifier les horaires…', click: () => spawn('open', [getSchedulePath()]) },
+    { type: 'separator' },
+    { label: 'Purger les snapshots Time Machine (Touch ID)…', click: () => {
+        const { timemachinePurge } = loadConfig();
+        purgeTimemachineSnapshots(
+          timemachinePurge?.reclaimBytes ?? 100000000000,
+          timemachinePurge?.urgency ?? 4
+        );
+      } },
+    { type: 'separator' },
+    { label: 'Ouvrir le Moniteur d\'activité', click: () => spawn('open', ['-a', 'Activity Monitor']) },
     { type: 'separator' },
     { label: 'Quit', click: () => app.quit() }
   ]);
@@ -98,24 +538,42 @@ function updateMenu(topProc) {
 }
 
 app.whenReady().then(() => {
+  ensureScheduleFile();
+
   // Hide from the Dock — this is a pure menubar app
   if (app.dock) app.dock.hide();
+
+  // Launch at login
+  app.setLoginItemSettings({ openAtLogin: true });
 
   // Establish a baseline CPU reading
   getCpuLoad();
 
-  tray = new Tray(createCircleIcon(0));
+  let latestCpuPct = 0, latestMemPct = 0;
+
+  tray = new Tray(createBarsIcon(0, 0));
   tray.setToolTip('CPU Monitor — reading…');
-  updateMenu({ name: '—', pct: 0 });
 
+  // Rebuild menu with fresh data each time the user opens it
+  tray.on('right-click', () => {
+    const topCpu = getTopCpuProcesses();
+    const topMem = getTopMemProcesses();
+    updateMenu(topCpu, topMem, latestCpuPct, latestMemPct);
+    tray.popUpContextMenu();
+  });
+
+  // Démarre le scheduler ; lui passe l'accès à la RAM courante
+  startScheduler();
+
+  // Update icon and tooltip every second
   setInterval(() => {
-    const load = getCpuLoad();
-    const pct = Math.round(load * 100);
-    const topProc = getTopProcess();
+    const cpuLoad = getCpuLoad();
+    const memLoad = getMemoryLoad();
+    latestCpuPct  = Math.round(cpuLoad * 100);
+    latestMemPct  = Math.round(memLoad * 100);
 
-    tray.setImage(createCircleIcon(load));
-    tray.setToolTip(`CPU: ${pct}%`);
-    updateMenu(topProc);
+    tray.setImage(createBarsIcon(cpuLoad, memLoad));
+    tray.setToolTip(`CPU: ${latestCpuPct}%  |  RAM: ${latestMemPct}%`);
   }, 1000);
 });
 
