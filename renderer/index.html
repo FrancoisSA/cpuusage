@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8">
+  <meta http-equiv="Content-Security-Policy"
+        content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'">
+  <title>MacMonitor</title>
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+<div id="app">
+
+  <!-- ── Header ─────────────────────────────────────────── -->
+  <header class="header">
+    <div class="gauges">
+      <div class="gauge-item">
+        <span class="gauge-label">CPU</span>
+        <div class="gauge-track"><div class="gauge-fill" id="cpu-fill"></div></div>
+        <span class="gauge-pct" id="cpu-pct">—</span>
+      </div>
+      <div class="gauge-item">
+        <span class="gauge-label">RAM</span>
+        <div class="gauge-track"><div class="gauge-fill" id="ram-fill"></div></div>
+        <span class="gauge-pct" id="ram-pct">—</span>
+      </div>
+    </div>
+    <div class="focus-pill" id="focus-pill" hidden>
+      <span id="focus-pill-name"></span>
+      <button class="pill-btn" id="focus-pill-off">✕</button>
+    </div>
+  </header>
+
+  <!-- ── Tabs ───────────────────────────────────────────── -->
+  <nav class="tabs">
+    <button class="tab active" data-tab="overview">Aperçu</button>
+    <button class="tab" data-tab="processes">Processus</button>
+    <button class="tab" data-tab="focus">Focus</button>
+    <button class="tab" data-tab="scheduler">Planning</button>
+  </nav>
+
+  <!-- ── Panels ─────────────────────────────────────────── -->
+  <main class="content">
+
+    <!-- Aperçu -->
+    <section id="tab-overview" class="panel active">
+      <div class="stat-grid">
+        <div class="stat-card"><div class="stat-val" id="s-cpu">—</div><div class="stat-lbl">CPU</div></div>
+        <div class="stat-card"><div class="stat-val" id="s-ram-pct">—</div><div class="stat-lbl">RAM %</div></div>
+        <div class="stat-card"><div class="stat-val" id="s-ram-used">—</div><div class="stat-lbl">Utilisée</div></div>
+        <div class="stat-card"><div class="stat-val" id="s-ram-free">—</div><div class="stat-lbl">Libre</div></div>
+      </div>
+      <div class="overview-focus-card" id="ov-focus-card">
+        <div class="ofc-title">Mode Focus</div>
+        <div class="ofc-body" id="ov-focus-body">Aucun profil actif</div>
+        <div class="ofc-actions" id="ov-focus-actions"></div>
+      </div>
+    </section>
+
+    <!-- Processus -->
+    <section id="tab-processes" class="panel">
+      <div class="proc-toolbar">
+        <div class="seg-ctrl" id="cat-filter">
+          <button class="seg active" data-cat="all">Tous</button>
+          <button class="seg" data-cat="app">Apps</button>
+          <button class="seg" data-cat="agent">Agents</button>
+        </div>
+        <div class="proc-toolbar-right">
+          <input type="search" id="proc-search" placeholder="Filtrer…">
+          <select id="proc-sort">
+            <option value="ram">RAM ↓</option>
+            <option value="cpu">CPU ↓</option>
+            <option value="name">Nom ↑</option>
+          </select>
+        </div>
+      </div>
+      <div class="proc-list" id="proc-list">
+        <div class="empty-msg">Chargement…</div>
+      </div>
+    </section>
+
+    <!-- Focus -->
+    <section id="tab-focus" class="panel">
+      <div class="section-header">
+        <span class="section-title">Profils Focus</span>
+        <button class="btn-sm btn-primary" id="btn-new-profile">+ Créer</button>
+      </div>
+      <div class="profile-list" id="profile-list">
+        <div class="empty-msg">Aucun profil configuré</div>
+      </div>
+
+      <!-- Éditeur inline -->
+      <div class="editor-overlay" id="editor-overlay" hidden>
+        <div class="editor-card">
+          <div class="editor-head">
+            <span class="editor-title" id="editor-title">Nouveau profil</span>
+            <button class="btn-icon" id="editor-cancel">✕</button>
+          </div>
+          <div class="editor-body">
+            <label class="field-label">Nom du profil</label>
+            <input type="text" class="field-input" id="ed-name" placeholder="LLM local">
+            <label class="field-label">Apps à fermer <span class="field-hint">— une par ligne</span></label>
+            <textarea class="field-area" id="ed-apps" rows="4" placeholder="Safari&#10;Slack&#10;Spotify"></textarea>
+            <label class="field-label">Daemons à suspendre <span class="field-hint">— label launchctl, un par ligne</span></label>
+            <textarea class="field-area" id="ed-daemons" rows="4"
+              placeholder="com.apple.suggestd&#10;com.apple.photoanalysisd"></textarea>
+          </div>
+          <div class="editor-foot">
+            <button class="btn-sm btn-danger" id="ed-delete" hidden>Supprimer</button>
+            <button class="btn-sm btn-primary" id="ed-save">Sauvegarder</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Planificateur -->
+    <section id="tab-scheduler" class="panel">
+      <div class="sched-list" id="sched-list">
+        <div class="empty-msg">Chargement…</div>
+      </div>
+      <div class="tm-block" id="tm-block"></div>
+      <div class="sched-foot">
+        <button class="btn-link" id="btn-open-sched">Modifier schedule.json →</button>
+      </div>
+    </section>
+
+  </main>
+</div>
+<script src="renderer.js"></script>
+</body>
+</html>

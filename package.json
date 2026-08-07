@@ -1,15 +1,15 @@
 {
-  "name": "cpu-monitor",
-  "version": "1.2.0",
-  "description": "macOS CPU monitor in the menubar",
+  "name": "mac-monitor",
+  "version": "2.0.0",
+  "description": "macOS system monitor and process manager in the menubar",
   "main": "main.js",
   "scripts": {
     "start": "electron .",
     "dist": "electron-builder --mac"
   },
   "build": {
-    "appId": "com.francoissalazar.cpumonitor",
-    "productName": "CPU Monitor",
+    "appId": "com.francoissalazar.macmonitor",
+    "productName": "MacMonitor",
     "mac": {
       "category": "public.app-category.utilities",
       "target": "dir",
@@ -17,7 +17,9 @@
     },
     "files": [
       "main.js",
-      "schedule.json"
+      "preload.js",
+      "schedule.json",
+      "renderer/**"
     ]
   },
   "devDependencies": {

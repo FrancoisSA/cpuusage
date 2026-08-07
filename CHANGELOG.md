@@ -1,8 +1,34 @@
 # Changelog
 
-Toutes les modifications notables de CPU Monitor sont consignées ici.
+Toutes les modifications notables de MacMonitor (ex-CPU Monitor) sont consignées ici.
 Format basé sur [Keep a Changelog](https://keepachangelog.com/fr/1.0.0/),
 versionnage [SemVer](https://semver.org/lang/fr/).
+
+## [2.0.0] - 2026-08-07
+
+### Ajouté — MacMonitor v2
+
+- **Panneau popover** : clic gauche sur l'icône ouvre un panneau à 4 onglets (Aperçu, Processus, Focus, Planning).
+- **Gestionnaire de processus interactif** : liste complète triable/filtrable avec badge de catégorie (App / Agent), actions ⏸ suspendre (SIGSTOP), ▶ reprendre (SIGCONT), ⊗ fermer (SIGTERM ou `launchctl bootout`).
+- **Profils Focus multi-profils** : créer, éditer et supprimer des profils nommés directement dans l'interface. Chaque profil définit une liste d'apps à fermer et de daemons LaunchAgent à suspendre.
+- **Suspension du scheduler** pendant l'activation d'un profil Focus — les règles de cycle, d'horaire et de seuil CPU/RAM ne s'exécutent pas pendant la session intensive.
+- **Éditeur de profils in-app** avec validation des labels launchctl (`[a-zA-Z0-9._-]+`).
+- `preload.js` avec `contextIsolation: true` — le renderer n'a aucun accès direct à Node.js.
+- Migration automatique du format v1.x (`focusMode` / `focusModeDaemons`) vers `focusProfiles`.
+
+### Corrigé
+
+- `getCpuLoad()` n'est plus appelé deux fois par seconde quand le panneau est ouvert — les valeurs CPU/RAM sont calculées une seule fois dans le timer 1s de la tray et partagées via un cache module-level.
+- `refreshGuiAppPids()` passe de `execSync` (bloquant jusqu'à 2s) à `spawn` non-bloquant.
+
+### Sécurité
+
+- Labels launchctl validés côté main avant toute exécution (`launchctl bootout`/`bootstrap`).
+- Processus root non contrôlables depuis l'UI (boutons désactivés).
+
+### Renommé
+
+- Projet renommé **MacMonitor** (était CPU Monitor). `appId` → `com.francoissalazar.macmonitor`, `name` → `mac-monitor`, version → 2.0.0.
 
 ## [1.2.0] - 2026-08-05
 

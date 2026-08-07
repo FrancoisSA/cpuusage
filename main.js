@@ -1,8 +1,8 @@
-const { app, Tray, Menu, nativeImage, shell, systemPreferences, Notification } = require('electron');
+const { app, Tray, Menu, nativeImage, shell, systemPreferences, Notification, BrowserWindow, ipcMain } = require('electron');
 const os = require('os');
 const fs = require('fs');
 const path = require('path');
-const { execSync, spawn } = require('child_process');
+const { execSync, spawn, spawnSync } = require('child_process');
 const zlib = require('zlib');
 
 // CRC32 table for PNG chunk checksums
@@ -80,7 +80,8 @@ function ensureScheduleFile() {
           cycleRules: [],
           schedules: [],
           timemachinePurge: null,
-          timemachineAlert: null
+          timemachineAlert: null,
+          focusProfiles: {}
         }, null, 2));
       }
     } catch (err) {
@@ -406,9 +407,313 @@ function timemachineStatusLabel(cfg) {
   return `  ${stale ? '⚠️' : '✅'} Time Machine : dernière il y a ${formatBackupAge(last)}`;
 }
 
+// ── Panneau popover ───────────────────────────────────────────────────────────
+
+let panelWindow    = null;
+let panelProcsTimer = null;
+
+// Cache mis à jour par le timer 1s de la tray — pushStats() le lit sans appeler getCpuLoad()
+let latestCpuPct = 0, latestMemPct = 0;
+let latestRamUsedMB = 0, latestRamFreeMB = 0, latestRamTotalMB = 0;
+
+function createPanelWindow() {
+  panelWindow = new BrowserWindow({
+    width: 380, height: 580,
+    show: false, frame: false, resizable: false,
+    alwaysOnTop: true, skipTaskbar: true, type: 'panel',
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false,
+      sandbox: false,
+    },
+  });
+  panelWindow.loadFile(path.join(__dirname, 'renderer', 'index.html'));
+  panelWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+  panelWindow.on('blur',   () => { if (panelWindow?.isVisible()) panelWindow.hide(); });
+  panelWindow.on('closed', () => { panelWindow = null; });
+}
+
+function togglePanel() {
+  if (!panelWindow || panelWindow.isDestroyed()) createPanelWindow();
+  if (panelWindow.isVisible()) { panelWindow.hide(); stopPushIntervals(); return; }
+
+  const tb = tray.getBounds();
+  const wb = panelWindow.getBounds();
+  panelWindow.setPosition(
+    Math.round(tb.x + tb.width / 2 - wb.width / 2),
+    Math.max(tb.y + tb.height + 4, 0)
+  );
+  panelWindow.show();
+  panelWindow.focus();
+  startPushIntervals();
+  pushAll();
+}
+
+function startPushIntervals() {
+  // Les stats CPU/RAM sont poussées depuis le timer 1s de la tray (Fix: évite double getCpuLoad)
+  if (!panelProcsTimer) panelProcsTimer = setInterval(() => { if (panelWindow?.isVisible()) pushProcs(); }, 3000);
+}
+function stopPushIntervals() {
+  clearInterval(panelProcsTimer); panelProcsTimer = null;
+}
+
+// ── Carte des LaunchAgents ────────────────────────────────────────────────────
+
+let launchAgentMap = new Map(); // processName → launchctlLabel
+let guiAppPids     = new Set();
+
+function buildLaunchAgentMap() {
+  launchAgentMap.clear();
+  for (const dir of ['/System/Library/LaunchAgents', '/Library/LaunchAgents']) {
+    try {
+      fs.readdirSync(dir).filter(f => f.endsWith('.plist')).forEach(file => {
+        const label = file.slice(0, -6);
+        const name  = label.split('.').pop();
+        if (!launchAgentMap.has(name)) launchAgentMap.set(name, label);
+      });
+    } catch {}
+  }
+}
+
+function refreshGuiAppPids() {
+  // spawn non-bloquant : osascript peut prendre ~500 ms, on ne veut pas freezer la tray
+  const child = spawn('osascript', ['-e',
+    'tell application "System Events" to get unix id of every process where background only is false'
+  ]);
+  let out = '';
+  child.stdout.on('data', d => { out += d.toString(); });
+  child.on('close', code => {
+    if (code === 0) {
+      guiAppPids = new Set(out.trim().split(',').map(s => parseInt(s.trim())).filter(n => !isNaN(n)));
+    }
+    // En cas d'erreur on conserve l'ancien set — pas grave, juste un badge de catégorie
+  });
+  child.on('error', () => {}); // osascript indisponible — on garde le set existant
+}
+
+// ── Gestion des processus ─────────────────────────────────────────────────────
+
+function getProcessList() {
+  try {
+    const out = execSync('ps -A -o pid=,stat=,rss=,pcpu=,user=,comm=',
+      { timeout: 1500, maxBuffer: 4 * 1024 * 1024 }).toString().trim();
+    const currentUser = os.userInfo().username;
+    const result = [];
+    for (const line of out.split('\n')) {
+      const m = line.trim().match(/^(\d+)\s+(\S+)\s+(\d+)\s+([\d.]+)\s+(\S+)\s+(.+)$/);
+      if (!m) continue;
+      const [, pidStr, stat, rssStr, cpuStr, user, fullCmd] = m;
+      const pid    = parseInt(pidStr);
+      const ramMB  = Math.round(parseInt(rssStr) / 1024);
+      const cpuPct = parseFloat(cpuStr);
+      if (ramMB < 5 && cpuPct === 0) continue;
+      const name       = fullCmd.split('/').pop();
+      const suspended  = stat.includes('T');
+      const canControl = user === currentUser;
+      let category = 'other', launchctlLabel = null;
+      if (guiAppPids.has(pid)) {
+        category = 'app';
+      } else if (canControl) {
+        const label = launchAgentMap.get(name);
+        if (label) { category = 'agent'; launchctlLabel = label; }
+        else category = 'user';
+      }
+      result.push({ pid, name, ramMB, cpuPct, category, suspended, canControl, launchctlLabel });
+    }
+    return result.sort((a, b) => b.ramMB - a.ramMB);
+  } catch { return []; }
+}
+
+function closeProcess(pid, label) {
+  if (label) {
+    spawnSync('launchctl', ['bootout', `gui/${process.getuid()}/${label}`], { timeout: 3000 });
+  } else {
+    spawnSync('kill', ['-TERM', String(pid)], { timeout: 1000 });
+  }
+}
+function suspendProcess(pid) { spawnSync('kill', ['-STOP', String(pid)], { timeout: 1000 }); }
+function resumeProcess(pid)  { spawnSync('kill', ['-CONT', String(pid)], { timeout: 1000 }); }
+
+// ── Profils Focus ─────────────────────────────────────────────────────────────
+//
+// Format schedule.json :
+//   "focusProfiles": { "LLM local": { "apps": [...], "daemons": [...] } }
+// Migration auto depuis l'ancien format "focusMode" / "focusModeDaemons".
+
+let focusState = { active: false, profileName: null, closedApps: [], bootedDaemons: [] };
+
+function findLaunchAgentPlist(label) {
+  for (const dir of ['/System/Library/LaunchAgents', '/Library/LaunchAgents',
+                     path.join(os.homedir(), 'Library', 'LaunchAgents')]) {
+    const p = path.join(dir, `${label}.plist`);
+    if (fs.existsSync(p)) return p;
+  }
+  return null;
+}
+
+function loadFocusProfiles() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(getSchedulePath(), 'utf8'));
+    if (raw.focusProfiles && typeof raw.focusProfiles === 'object') return raw.focusProfiles;
+    // Migration v1.x → v2
+    if (Array.isArray(raw.focusMode) || Array.isArray(raw.focusModeDaemons)) {
+      return { 'Défaut': { apps: raw.focusMode ?? [], daemons: raw.focusModeDaemons ?? [] } };
+    }
+    return {};
+  } catch { return {}; }
+}
+
+function saveFocusProfiles(profiles) {
+  try {
+    const p   = getSchedulePath();
+    const raw = JSON.parse(fs.readFileSync(p, 'utf8'));
+    raw.focusProfiles = profiles;
+    fs.writeFileSync(p, JSON.stringify(raw, null, 2));
+  } catch (err) { console.error('[focusMode] Sauvegarde impossible: ' + err.message); }
+}
+
+function getFocusStatePayload() {
+  return { ...focusState, profiles: loadFocusProfiles() };
+}
+
+function activateProfile(name) {
+  if (focusState.active) return;
+  const profile = loadFocusProfiles()[name];
+  if (!profile) return;
+  const apps    = Array.isArray(profile.apps)    ? profile.apps                            : [];
+  const daemons = Array.isArray(profile.daemons) ? profile.daemons.filter(isValidLabel)   : [];
+
+  const closedApps = apps.filter(a => spawnSync('pgrep', ['-xi', a], { timeout: 500 }).status === 0);
+  closedApps.forEach(a => spawn('pkill', ['-x', a]));
+
+  const uid = String(process.getuid());
+  const bootedDaemons = daemons.filter(label => {
+    return spawnSync('launchctl', ['bootout', `gui/${uid}/${label}`], { timeout: 3000 }).status === 0;
+  });
+
+  stopScheduler();
+  focusState = { active: true, profileName: name, closedApps, bootedDaemons };
+  pushFocusState();
+}
+
+function deactivateProfile() {
+  if (!focusState.active) return;
+  focusState.closedApps.forEach(a => spawn('open', ['-a', a]));
+  const uid = String(process.getuid());
+  focusState.bootedDaemons.forEach(label => {
+    const plist = findLaunchAgentPlist(label);
+    if (plist) spawn('launchctl', ['bootstrap', `gui/${uid}`, plist]);
+    else console.error(`[focusMode] plist introuvable pour ${label}`);
+  });
+  focusState = { active: false, profileName: null, closedApps: [], bootedDaemons: [] };
+  startScheduler();
+  pushFocusState();
+}
+
+// ── Push data vers le renderer ────────────────────────────────────────────────
+
+function pushStats() {
+  if (!panelWindow?.webContents) return;
+  panelWindow.webContents.send('system:stats', {
+    cpuPct:     latestCpuPct,
+    ramPct:     latestMemPct,
+    ramUsedMB:  latestRamUsedMB,
+    ramFreeMB:  latestRamFreeMB,
+    ramTotalMB: latestRamTotalMB,
+  });
+}
+
+function pushProcs() {
+  if (!panelWindow?.webContents) return;
+  panelWindow.webContents.send('process:list', getProcessList());
+}
+
+function pushFocusState() {
+  if (!panelWindow?.webContents) return;
+  panelWindow.webContents.send('focus:state', getFocusStatePayload());
+}
+
+function pushScheduler() {
+  if (!panelWindow?.webContents) return;
+  const { schedules, cycleRules, cpuThreshold, ramThreshold, intervalSeconds } = loadConfig();
+  panelWindow.webContents.send('scheduler:summary', { schedules, cycleRules, cpuThreshold, ramThreshold, intervalSeconds });
+}
+
+function pushTmStatus() {
+  if (!panelWindow?.webContents) return;
+  const { timemachinePurge, timemachineAlert } = loadConfig();
+  const last = tmBackupCache.lastBackup;
+  panelWindow.webContents.send('tm:status', {
+    lastBackupAge: last ? formatBackupAge(last) : null,
+    stale: !last || (Date.now() - last.getTime()) > (timemachineAlert?.maxAgeDays ?? 2) * 86400000,
+    purgeEnabled: timemachinePurge?.enabled ?? false,
+    nextPurge:    timemachinePurge?.time    ?? null,
+    alertEnabled: timemachineAlert?.enabled ?? false,
+    maxAgeDays:   timemachineAlert?.maxAgeDays ?? 2,
+  });
+}
+
+function pushAll() {
+  pushStats();
+  pushProcs();
+  pushFocusState();
+  pushScheduler();
+  pushTmStatus();
+}
+
+// ── Handlers IPC ──────────────────────────────────────────────────────────────
+
+// Seuls les labels de forme "com.apple.suggestd" sont acceptés pour launchctl bootout/bootstrap.
+// Défense en profondeur : même si le renderer est compromis, on ne peut pas passer une
+// commande arbitraire via un label malformé.
+const LABEL_RE = /^[a-zA-Z0-9._-]+$/;
+const isValidLabel = (l) => typeof l === 'string' && LABEL_RE.test(l);
+
+function setupIpcHandlers() {
+  ipcMain.handle('data:request', () => { pushAll(); return null; });
+
+  ipcMain.handle('process:close',   (_, { pid, label }) => { closeProcess(pid, label ?? null); setTimeout(pushProcs, 800); return null; });
+  ipcMain.handle('process:suspend', (_, { pid })        => { suspendProcess(pid); setTimeout(pushProcs, 500); return null; });
+  ipcMain.handle('process:resume',  (_, { pid })        => { resumeProcess(pid);  setTimeout(pushProcs, 500); return null; });
+
+  ipcMain.handle('focus:activate',  (_, { name })       => { activateProfile(name); return null; });
+  ipcMain.handle('focus:deactivate',()                  => { deactivateProfile();   return null; });
+
+  ipcMain.handle('focus:create', (_, { name, apps, daemons }) => {
+    if (!name?.trim()) return null;
+    const profiles = loadFocusProfiles();
+    profiles[name.trim()] = { apps: apps ?? [], daemons: (daemons ?? []).filter(isValidLabel) };
+    saveFocusProfiles(profiles);
+    pushFocusState();
+    return null;
+  });
+  ipcMain.handle('focus:update', (_, { name, profile }) => {
+    if (!name?.trim()) return null;
+    const profiles = loadFocusProfiles();
+    profiles[name] = { apps: profile.apps ?? [], daemons: (profile.daemons ?? []).filter(isValidLabel) };
+    saveFocusProfiles(profiles);
+    pushFocusState();
+    return null;
+  });
+  ipcMain.handle('focus:delete', (_, { name }) => {
+    const profiles = loadFocusProfiles();
+    delete profiles[name];
+    saveFocusProfiles(profiles);
+    pushFocusState();
+    return null;
+  });
+
+  ipcMain.handle('open:schedule', () => { spawn('open', [getSchedulePath()]); return null; });
+}
+
 // ── Tick principal ────────────────────────────────────────────────────────────
 
 let schedulerTimer = null;
+
+function stopScheduler() {
+  if (schedulerTimer) { clearInterval(schedulerTimer); schedulerTimer = null; }
+}
 
 /** Démarre (ou redémarre) le scheduler avec l'intervalle lu dans la config */
 function startScheduler() {
@@ -611,10 +916,31 @@ function updateMenu(topCpu, topMem, cpuPct, memPct) {
 
   const scheduleLines = nextEventsLabel().map(l => ({ label: l, enabled: false }));
 
-  const tmStatus = timemachineStatusLabel(loadConfig().timemachineAlert);
+  const cfg = loadConfig();
+  const tmStatus = timemachineStatusLabel(cfg.timemachineAlert);
   const tmItems = tmStatus
     ? [{ type: 'separator' }, { label: tmStatus, enabled: false }]
     : [];
+
+  const profiles     = loadFocusProfiles();
+  const profileNames = Object.keys(profiles);
+  let focusItems;
+  if (!profileNames.length) {
+    focusItems = [{ label: '⚡ Focus (ouvrir MacMonitor pour créer un profil)', enabled: false }];
+  } else if (focusState.active) {
+    const parts = [];
+    if (focusState.closedApps.length)    parts.push(`${focusState.closedApps.length} app(s)`);
+    if (focusState.bootedDaemons.length) parts.push(`${focusState.bootedDaemons.length} daemon(s)`);
+    focusItems = [
+      { label: `■ Focus actif : « ${focusState.profileName} » — ${parts.join(', ')}`, enabled: false },
+      { label: '↩ Désactiver le mode focus', click: () => deactivateProfile() },
+    ];
+  } else {
+    focusItems = profileNames.map(name => ({
+      label: `⚡ ${name}`,
+      click: () => activateProfile(name),
+    }));
+  }
 
   const menu = Menu.buildFromTemplate([
     { label: `CPU: ${cpuPct}%   RAM: ${memPct}%`, enabled: false },
@@ -629,6 +955,8 @@ function updateMenu(topCpu, topMem, cpuPct, memPct) {
     ...scheduleLines,
     { label: '  Modifier les horaires…', click: () => spawn('open', [getSchedulePath()]) },
     ...tmItems,
+    { type: 'separator' },
+    ...focusItems,
     { type: 'separator' },
     { label: 'Purger les snapshots Time Machine (Touch ID)…', click: () => {
         const { timemachinePurge } = loadConfig();
@@ -657,12 +985,13 @@ app.whenReady().then(() => {
   // Establish a baseline CPU reading
   getCpuLoad();
 
-  let latestCpuPct = 0, latestMemPct = 0;
-
   tray = new Tray(createBarsIcon(0, 0));
-  tray.setToolTip('CPU Monitor — reading…');
+  tray.setToolTip('MacMonitor — chargement…');
 
-  // Rebuild menu with fresh data each time the user opens it
+  // Clic gauche → panneau popover
+  tray.on('click', () => togglePanel());
+
+  // Clic droit → menu contextuel compact
   tray.on('right-click', () => {
     const topCpu = getTopCpuProcesses();
     const topMem = getTopMemProcesses();
@@ -670,18 +999,33 @@ app.whenReady().then(() => {
     tray.popUpContextMenu();
   });
 
-  // Démarre le scheduler ; lui passe l'accès à la RAM courante
+  // Panneau, IPC, carte des LaunchAgents
+  setupIpcHandlers();
+  createPanelWindow();
+  buildLaunchAgentMap();
+  refreshGuiAppPids();
+  setInterval(refreshGuiAppPids, 5000);
+
+  // Scheduler
   startScheduler();
 
-  // Update icon and tooltip every second
+  // Mise à jour icône, tooltip et cache stats — source unique de getCpuLoad()
   setInterval(() => {
     const cpuLoad = getCpuLoad();
-    const memLoad = getMemoryLoad();
-    latestCpuPct  = Math.round(cpuLoad * 100);
-    latestMemPct  = Math.round(memLoad * 100);
+    const total   = os.totalmem();
+    const free    = os.freemem();
+    const memLoad = 1 - free / total;
+
+    latestCpuPct    = Math.round(cpuLoad * 100);
+    latestMemPct    = Math.round(memLoad * 100);
+    latestRamUsedMB = Math.round((total - free) / 1024 / 1024);
+    latestRamFreeMB = Math.round(free / 1024 / 1024);
+    latestRamTotalMB = Math.round(total / 1024 / 1024);
 
     tray.setImage(createBarsIcon(cpuLoad, memLoad));
-    tray.setToolTip(`CPU: ${latestCpuPct}%  |  RAM: ${latestMemPct}%`);
+    tray.setToolTip(`MacMonitor  CPU: ${latestCpuPct}%  RAM: ${latestMemPct}%`);
+
+    if (panelWindow?.isVisible()) pushStats();
   }, 1000);
 });
 

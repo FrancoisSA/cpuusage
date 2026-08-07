@@ -26,5 +26,15 @@
   "timemachineAlert": {
     "enabled": true,
     "maxAgeDays": 2
-  }
+  },
+  "focusMode": [],
+  "focusModeDaemons": [
+    "com.apple.suggestd",
+    "com.apple.photoanalysisd",
+    "com.apple.mediaanalysisd",
+    "com.apple.intelligencecontextd",
+    "com.apple.corespotlightd",
+    "com.apple.naturallanguaged",
+    "com.apple.duetexpertd"
+  ]
 }
