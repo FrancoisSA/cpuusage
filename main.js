@@ -139,6 +139,40 @@ function runTimeScheduler(schedules) {
   }
 }
 
+// ── Redémarrages différés ─────────────────────────────────────────────────────
+//
+// Les règles cycliques et les seuils CPU/RAM tuent une app puis programment son
+// redémarrage via setTimeout. Ces timers doivent être annulables : sinon un
+// redémarrage armé juste avant l'entrée en mode Focus se déclenche PENDANT le
+// focus et relance une app que l'utilisateur voulait garder fermée (ex. Insync).
+const pendingRestarts = new Set();
+
+/**
+ * Programme le redémarrage différé d'une app, en gardant une poignée annulable.
+ * Le redémarrage est ignoré si un mode Focus est actif au moment où il se déclenche.
+ * @param {number} delayMs - Délai avant redémarrage.
+ * @param {() => void} onFire - Action de redémarrage (open + éventuel changement d'état).
+ */
+function scheduleRestart(delayMs, onFire) {
+  const t = setTimeout(() => {
+    pendingRestarts.delete(t);
+    if (focusState.active) return; // mode Focus : on n'auto-relance pas
+    onFire();
+  }, delayMs);
+  pendingRestarts.add(t);
+  return t;
+}
+
+/** Annule tous les redémarrages différés en attente et réarme les seuils. */
+function cancelPendingRestarts() {
+  for (const t of pendingRestarts) clearTimeout(t);
+  pendingRestarts.clear();
+  // Sans ce reset, les machines à états resteraient bloquées en
+  // 'triggered'/'restarting' et cesseraient de surveiller après le focus.
+  cpuThresholdState = 'watching';
+  ramThresholdState = 'watching';
+}
+
 // ── Règles cycliques (toutes les N minutes) ───────────────────────────────────
 
 // Suivi : appName -> timestamp du dernier kill
@@ -156,7 +190,7 @@ function runCycleRules(cycleRules) {
     if (elapsed >= everyMinutes) {
       cycleLastKill.set(app, now);
       spawn('pkill', ['-x', app]);
-      setTimeout(() => spawn('open', ['-a', app]), restartAfterMinutes * 60 * 1000);
+      scheduleRestart(restartAfterMinutes * 60 * 1000, () => spawn('open', ['-a', app]));
     }
   }
 }
@@ -192,10 +226,10 @@ function runCpuThreshold(cfg) {
     cpuThresholdState = 'triggered';
     spawn('pkill', ['-x', app]);
 
-    setTimeout(() => {
+    scheduleRestart(restartAfterMinutes * 60 * 1000, () => {
       spawn('open', ['-a', app]);
       cpuThresholdState = 'restarting';
-    }, restartAfterMinutes * 60 * 1000);
+    });
 
   } else if (cpuThresholdState === 'restarting' && usedPct < pct) {
     cpuThresholdState = 'watching';
@@ -220,11 +254,11 @@ function runRamThreshold(cfg) {
     ramThresholdState = 'triggered';
     spawn('pkill', ['-x', app]);
 
-    setTimeout(() => {
+    scheduleRestart(restartAfterMinutes * 60 * 1000, () => {
       spawn('open', ['-a', app]);
       // Repasse en veille seulement quand la RAM est redescendue (vérifié au prochain tick)
       ramThresholdState = 'restarting';
-    }, restartAfterMinutes * 60 * 1000);
+    });
 
   } else if (ramThresholdState === 'restarting' && usedMB < mb) {
     // RAM redescendue après redémarrage : on surveille à nouveau
@@ -713,6 +747,9 @@ let schedulerTimer = null;
 
 function stopScheduler() {
   if (schedulerTimer) { clearInterval(schedulerTimer); schedulerTimer = null; }
+  // Annule aussi les redémarrages déjà armés : sinon ils relanceraient une app
+  // pendant le mode Focus (activateProfile appelle stopScheduler).
+  cancelPendingRestarts();
 }
 
 /** Démarre (ou redémarre) le scheduler avec l'intervalle lu dans la config */

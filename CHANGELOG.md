@@ -4,6 +4,12 @@ Toutes les modifications notables de MacMonitor (ex-CPU Monitor) sont consignée
 Format basé sur [Keep a Changelog](https://keepachangelog.com/fr/1.0.0/),
 versionnage [SemVer](https://semver.org/lang/fr/).
 
+## [2.0.1] - 2026-08-21
+
+### Corrigé
+
+- **Mode Focus : plus de redémarrage automatique intempestif d'une app.** Les redémarrages différés programmés par les seuils CPU/RAM et les règles cycliques (via `setTimeout`) n'étaient pas annulés à l'entrée en mode Focus. Un redémarrage armé juste avant l'activation se déclenchait donc pendant la session Focus et relançait l'app concernée (ex. Insync). Ces timers sont désormais suivis (`pendingRestarts`), annulés au démarrage d'un profil Focus, et tout redémarrage automatique est refusé tant qu'un Focus est actif. Les machines à états des seuils CPU/RAM sont réarmées à la sortie pour reprendre la surveillance normalement.
+
 ## [2.0.0] - 2026-08-07
 
 ### Ajouté — MacMonitor v2
