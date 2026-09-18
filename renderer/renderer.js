@@ -28,22 +28,37 @@ function gaugeColor(pct) {
   return 'var(--red)';
 }
 
-api.onStats(({ cpuPct, ramPct, ramUsedMB, ramFreeMB, ramTotalMB }) => {
+const MP_LABELS = { normal: 'Normale', warn: 'Attention', critical: 'Critique' };
+// Pression = 3 paliers discrets (pas de %) : on les projette sur la jauge en tiers,
+// avec la même couleur que le reste de l'UI (mp-dot, notifications).
+const MP_FILL  = { normal: 33, warn: 66, critical: 100 };
+const MP_COLOR = { normal: 'var(--green)', warn: 'var(--orange)', critical: 'var(--red)' };
+
+api.onStats(({ cpuPct, ramPct, ramUsedMB, ramFreeMB, ramTotalMB, memPressure }) => {
   // Header gauges
   const cpuFill = document.getElementById('cpu-fill');
   const ramFill = document.getElementById('ram-fill');
   cpuFill.style.width = cpuPct + '%';
   cpuFill.style.backgroundColor = gaugeColor(cpuPct);
-  ramFill.style.width = ramPct + '%';
-  ramFill.style.backgroundColor = gaugeColor(ramPct);
+
+  // Jauge RAM = pression mémoire (kern.memorystatus_vm_pressure_level), pas le % brut
+  // utilisé : macOS compresse/cache agressivement, un % élevé n'indique pas un risque réel.
+  const mp = memPressure ?? 'normal';
+  ramFill.style.width = (MP_FILL[mp] ?? MP_FILL.normal) + '%';
+  ramFill.style.backgroundColor = MP_COLOR[mp] ?? MP_COLOR.normal;
   document.getElementById('cpu-pct').textContent = cpuPct + '%';
-  document.getElementById('ram-pct').textContent = ramPct + '%';
+  document.getElementById('ram-pct').textContent = MP_LABELS[mp] ?? '—';
+  document.getElementById('ram-track').className = 'gauge-track mp-' + mp;
 
   // Aperçu stats
   document.getElementById('s-cpu').textContent       = cpuPct + '%';
   document.getElementById('s-ram-pct').textContent   = ramPct + '%';
   document.getElementById('s-ram-used').textContent  = fmtMB(ramUsedMB);
   document.getElementById('s-ram-free').textContent  = fmtMB(ramFreeMB);
+
+  // Pression mémoire (kern.memorystatus_vm_pressure_level) — plus fiable que le % RAM
+  document.getElementById('mp-dot').className = 'mp-dot mp-' + (memPressure ?? 'normal');
+  document.getElementById('mp-label').textContent = 'Pression mémoire : ' + (MP_LABELS[memPressure] ?? '—');
 });
 
 // ── Focus state ──────────────────────────────────────────
@@ -67,6 +82,19 @@ function renderFocusPill() {
 
 document.getElementById('focus-pill-off').addEventListener('click', () => {
   api.focusDeactivate();
+});
+
+// ── Caféinate ────────────────────────────────────────────
+api.onCaffeinate(({ active }) => {
+  const btn = document.getElementById('caffeine-toggle');
+  btn.classList.toggle('active', active);
+  btn.title = active
+    ? 'Mise en veille bloquée — cliquer pour réactiver la veille'
+    : 'Empêcher la mise en veille (caféinate)';
+});
+
+document.getElementById('caffeine-toggle').addEventListener('click', () => {
+  api.caffeinateToggle();
 });
 
 function renderOverviewFocus() {
@@ -368,6 +396,14 @@ api.onTm(({ lastBackupAge, stale, purgeEnabled, nextPurge, alertEnabled, maxAgeD
 document.getElementById('btn-open-sched').addEventListener('click', () => {
   api.openSchedule();
 });
+
+document.getElementById('btn-purge-tm').addEventListener('click', () => {
+  api.purgeTimeMachine();
+});
+
+// ── Actions système (pied de panneau) ────────────────────
+document.getElementById('btn-activity').addEventListener('click', () => api.openActivityMonitor());
+document.getElementById('btn-quit').addEventListener('click', () => api.quit());
 
 // ── Utilitaires ──────────────────────────────────────────
 function fmtMB(mb) {

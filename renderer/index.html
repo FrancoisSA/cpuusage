@@ -20,7 +20,7 @@
       </div>
       <div class="gauge-item">
         <span class="gauge-label">RAM</span>
-        <div class="gauge-track"><div class="gauge-fill" id="ram-fill"></div></div>
+        <div class="gauge-track" id="ram-track"><div class="gauge-fill" id="ram-fill"></div></div>
         <span class="gauge-pct" id="ram-pct">—</span>
       </div>
     </div>
@@ -28,6 +28,7 @@
       <span id="focus-pill-name"></span>
       <button class="pill-btn" id="focus-pill-off">✕</button>
     </div>
+    <button class="caffeine-btn" id="caffeine-toggle" title="Empêcher la mise en veille (caféinate)">☕</button>
   </header>
 
   <!-- ── Tabs ───────────────────────────────────────────── -->
@@ -48,6 +49,10 @@
         <div class="stat-card"><div class="stat-val" id="s-ram-pct">—</div><div class="stat-lbl">RAM %</div></div>
         <div class="stat-card"><div class="stat-val" id="s-ram-used">—</div><div class="stat-lbl">Utilisée</div></div>
         <div class="stat-card"><div class="stat-val" id="s-ram-free">—</div><div class="stat-lbl">Libre</div></div>
+      </div>
+      <div class="mem-pressure-card" id="mem-pressure-card">
+        <span class="mp-dot" id="mp-dot"></span>
+        <span class="mp-label" id="mp-label">Pression mémoire : —</span>
       </div>
       <div class="overview-focus-card" id="ov-focus-card">
         <div class="ofc-title">Mode Focus</div>
@@ -119,11 +124,18 @@
       </div>
       <div class="tm-block" id="tm-block"></div>
       <div class="sched-foot">
+        <button class="btn-link" id="btn-purge-tm">Purger les snapshots (Touch ID)</button>
         <button class="btn-link" id="btn-open-sched">Modifier schedule.json →</button>
       </div>
     </section>
 
   </main>
+
+  <!-- ── Pied : actions système (toujours visibles) ─────── -->
+  <footer class="app-foot">
+    <button class="foot-btn" id="btn-activity">Moniteur d'activité</button>
+    <button class="foot-btn danger" id="btn-quit">Quitter</button>
+  </footer>
 </div>
 <script src="renderer.js"></script>
 </body>

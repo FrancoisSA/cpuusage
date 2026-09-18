@@ -4,6 +4,22 @@ Toutes les modifications notables de MacMonitor (ex-CPU Monitor) sont consignée
 Format basé sur [Keep a Changelog](https://keepachangelog.com/fr/1.0.0/),
 versionnage [SemVer](https://semver.org/lang/fr/).
 
+## [2.1.0] - 2026-09-18
+
+### Ajouté
+
+- **Caféinate** : bouton ☕ dans l'en-tête du panneau qui empêche la mise en veille de l'écran et du système (`powerSaveBlocker.start('prevent-display-sleep')`, équivalent de `caffeinate -di`). État visible immédiatement : bouton allumé en jaune dans le panneau, pastille jaune sur l'icône menubar, tooltip `☕ éveillé`. Arrêt explicite du blocker dans `before-quit`.
+- **Pression mémoire réelle** : lecture de `kern.memorystatus_vm_pressure_level` (normal / attention / critique), throttlée à ~2s. Plus fiable que le % de RAM utilisée, qui est trompeur sur macOS à cause de la compression mémoire agressive.
+  - La jauge RAM de l'en-tête et la barre droite de l'icône menubar affichent désormais ce niveau (remplissage par tiers, couleur verte/orange/rouge) au lieu du % brut.
+  - Carte dédiée « Pression mémoire » dans l'onglet Aperçu.
+  - **Alerte** quand le niveau passe critique : notification macOS + bip système (`shell.beep()`, audible même en Ne pas déranger) + anneau pulsant rouge sur la jauge. Cooldown de 3 min entre deux alertes. Activable/désactivable via `memoryPressureAlert.enabled` dans `schedule.json` (activé par défaut).
+
+### Modifié
+
+- **Menu contextuel clic droit supprimé.** Clic gauche et clic droit sur l'icône ouvrent désormais le même panneau — toutes les actions (Top CPU/RAM, horaires, profils Focus, purge Time Machine, Moniteur d'activité, Quitter) vivent dans le panneau et son pied de page.
+- Nouveau pied de panneau toujours visible avec les actions système (**Moniteur d'activité**, **Quitter**).
+- Bouton **Purger les snapshots (Touch ID)** déplacé dans l'onglet Planning.
+
 ## [2.0.1] - 2026-08-21
 
 ### Corrigé

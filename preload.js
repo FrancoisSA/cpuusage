@@ -8,6 +8,7 @@ contextBridge.exposeInMainWorld('api', {
   onFocus:     (cb) => ipcRenderer.on('focus:state',       (_, d) => cb(d)),
   onScheduler: (cb) => ipcRenderer.on('scheduler:summary', (_, d) => cb(d)),
   onTm:        (cb) => ipcRenderer.on('tm:status',         (_, d) => cb(d)),
+  onCaffeinate:(cb) => ipcRenderer.on('caffeinate:state',   (_, d) => cb(d)),
 
   // Process actions
   closeProcess:   (pid, label) => ipcRenderer.invoke('process:close',   { pid, label }),
@@ -26,4 +27,10 @@ contextBridge.exposeInMainWorld('api', {
 
   // Open schedule.json in default editor
   openSchedule: () => ipcRenderer.invoke('open:schedule'),
+
+  // System actions (moved from the old right-click menu into the panel)
+  openActivityMonitor: () => ipcRenderer.invoke('system:activityMonitor'),
+  purgeTimeMachine:    () => ipcRenderer.invoke('tm:purge'),
+  quit:                () => ipcRenderer.invoke('system:quit'),
+  caffeinateToggle:    () => ipcRenderer.invoke('caffeinate:toggle'),
 });

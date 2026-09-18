@@ -97,6 +97,16 @@ input:focus, textarea:focus, select:focus { border-color: var(--accent); }
   background: var(--surface2);
   border-radius: 3px;
   overflow: hidden;
+  box-shadow: 0 0 0 0 transparent;
+  transition: box-shadow var(--transition);
+}
+/* Pression mémoire (kern.memorystatus_vm_pressure_level) reportée sur la jauge RAM,
+   toujours visible dans le header — plus fiable que le % de RAM affiché par la barre. */
+#ram-track.mp-warn     { box-shadow: 0 0 0 2px var(--orange); }
+#ram-track.mp-critical { box-shadow: 0 0 0 2px var(--red); animation: mp-pulse 1s ease-in-out infinite; }
+@keyframes mp-pulse {
+  0%, 100% { box-shadow: 0 0 0 2px var(--red); }
+  50%      { box-shadow: 0 0 0 4px var(--red); }
 }
 .gauge-fill {
   height: 100%;
@@ -109,7 +119,8 @@ input:focus, textarea:focus, select:focus { border-color: var(--accent); }
   font-size: 11px;
   font-weight: 600;
   color: var(--text);
-  width: 32px;
+  min-width: 32px;
+  white-space: nowrap;
   text-align: right;
 }
 
@@ -133,6 +144,29 @@ input:focus, textarea:focus, select:focus { border-color: var(--accent); }
   line-height: 1;
 }
 .pill-btn:hover { color: #fff; }
+
+/* Caféinate toggle in header */
+.caffeine-btn {
+  flex-shrink: 0;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 14px;
+  background: var(--surface2);
+  filter: grayscale(1);
+  opacity: 0.55;
+  transition: background var(--transition), box-shadow var(--transition), filter var(--transition), opacity var(--transition);
+}
+.caffeine-btn:hover { opacity: 0.85; }
+.caffeine-btn.active {
+  background: var(--warn);
+  filter: none;
+  opacity: 1;
+  box-shadow: 0 0 0 3px rgba(255, 214, 10, 0.25);
+}
 
 /* ── Tabs ───────────────────────────────────────────────── */
 .tabs {
@@ -214,6 +248,36 @@ input:focus, textarea:focus, select:focus { border-color: var(--accent); }
   font-size: 11px;
   color: var(--text3);
 }
+.mem-pressure-card {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  background: var(--surface);
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  padding: 10px 12px;
+  margin-bottom: 8px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text);
+  transition: border-color var(--transition);
+}
+.mp-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--text3);
+  transition: background var(--transition), box-shadow var(--transition);
+}
+.mp-dot.mp-normal   { background: var(--green); }
+.mp-dot.mp-warn     { background: var(--orange); }
+.mp-dot.mp-critical {
+  background: var(--red);
+  box-shadow: 0 0 0 3px rgba(255, 69, 58, 0.25);
+}
+.mem-pressure-card:has(.mp-critical) { border-color: var(--red); }
+
 .overview-focus-card {
   background: var(--surface);
   border-radius: var(--radius);
@@ -454,7 +518,7 @@ input:focus, textarea:focus, select:focus { border-color: var(--accent); }
 .tm-row { display: flex; justify-content: space-between; padding: 2px 0; }
 .tm-key { color: var(--text2); }
 .tm-val { color: var(--text); font-weight: 500; }
-.sched-foot { display: flex; justify-content: center; }
+.sched-foot { display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
 
 /* ── Buttons ────────────────────────────────────────────── */
 .btn-sm {
@@ -489,3 +553,22 @@ input:focus, textarea:focus, select:focus { border-color: var(--accent); }
   text-decoration: none;
 }
 .btn-link:hover { text-decoration: underline; }
+
+/* ── Pied : actions système (toujours visibles) ─────────── */
+.app-foot {
+  display: flex;
+  flex-shrink: 0;
+  border-top: 1px solid var(--border);
+  background: var(--bg);
+}
+.foot-btn {
+  flex: 1;
+  padding: 10px 8px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text2);
+  transition: background var(--transition), color var(--transition);
+}
+.foot-btn + .foot-btn { border-left: 1px solid var(--border); }
+.foot-btn:hover        { background: var(--surface); color: var(--text); }
+.foot-btn.danger:hover { color: var(--danger); }

@@ -1,4 +1,4 @@
-const { app, Tray, Menu, nativeImage, shell, systemPreferences, Notification, BrowserWindow, ipcMain } = require('electron');
+const { app, Tray, nativeImage, shell, systemPreferences, Notification, BrowserWindow, ipcMain, powerSaveBlocker } = require('electron');
 const os = require('os');
 const fs = require('fs');
 const path = require('path');
@@ -102,9 +102,13 @@ function loadConfig() {
       cycleRules:       Array.isArray(raw.cycleRules) ? raw.cycleRules : [],
       timemachinePurge: raw.timemachinePurge ?? null,
       timemachineAlert: raw.timemachineAlert ?? null,
+      memoryPressureAlert: raw.memoryPressureAlert ?? { enabled: true },
     };
   } catch {
-    return { intervalSeconds: 30, ramThreshold: null, cpuThreshold: null, schedules: [], cycleRules: [], timemachinePurge: null, timemachineAlert: null };
+    return {
+      intervalSeconds: 30, ramThreshold: null, cpuThreshold: null, schedules: [], cycleRules: [],
+      timemachinePurge: null, timemachineAlert: null, memoryPressureAlert: { enabled: true },
+    };
   }
 }
 
@@ -263,6 +267,54 @@ function runRamThreshold(cfg) {
   } else if (ramThresholdState === 'restarting' && usedMB < mb) {
     // RAM redescendue après redémarrage : on surveille à nouveau
     ramThresholdState = 'watching';
+  }
+}
+
+// ── Pression mémoire (vm_pressure) ────────────────────────────────────────────
+//
+// Le % de RAM utilisée est trompeur sur macOS : le système compresse et met en
+// cache agressivement, un taux élevé n'indique donc pas forcément un risque.
+// kern.memorystatus_vm_pressure_level reflète l'état RÉEL du gestionnaire de
+// mémoire XNU : 1 normal, 2 attention (compression/swap actifs), 4 critique
+// (l'OS commence à tuer des process — gel ou crash imminent si ça persiste).
+
+const MEM_PRESSURE_LEVELS = { 1: 'normal', 2: 'warn', 4: 'critical' };
+const MEM_PRESSURE_ALERT_COOLDOWN_MS = 3 * 60 * 1000; // ne pas re-notifier avant 3 min
+
+let memPressureLevel = 'normal';
+let memPressureLastNotified = 0;
+
+/** Lit le niveau de pression mémoire XNU ; 'normal' par défaut si indisponible (non-macOS, sysctl absent) */
+function readMemoryPressureLevel() {
+  try {
+    const raw = execSync('sysctl -n kern.memorystatus_vm_pressure_level', { timeout: 1000 }).toString().trim();
+    return MEM_PRESSURE_LEVELS[Number(raw)] ?? 'normal';
+  } catch (err) {
+    console.error('[mempressure] Lecture impossible: ' + err.message);
+    return 'normal';
+  }
+}
+
+/** Notifie (avec cooldown, pour ne pas spammer) quand la pression mémoire est critique */
+function runMemoryPressureAlert(cfg, level) {
+  if (!cfg || cfg.enabled !== true) return;
+  if (level !== 'critical') return;
+
+  const now = Date.now();
+  if (now - memPressureLastNotified < MEM_PRESSURE_ALERT_COOLDOWN_MS) return;
+  memPressureLastNotified = now;
+
+  const body = 'Le système compresse/swap agressivement et peut geler ou tuer des applications. '
+             + 'Ferme des applications gourmandes ou active un profil Focus.';
+
+  // Bip système : audible même si le centre de notifications est en Ne pas déranger
+  // ou si les notifications de l'app sont désactivées côté réglages macOS.
+  shell.beep();
+
+  if (Notification.isSupported()) {
+    new Notification({ title: '🔴 Pression mémoire critique', body }).show();
+  } else {
+    console.error('[mempressure] ' + body);
   }
 }
 
@@ -431,14 +483,27 @@ function runTimemachineAlert(cfg) {
   }
 }
 
-/** Ligne de statut pour le menu (null si l'alerte est désactivée) */
-function timemachineStatusLabel(cfg) {
-  if (!cfg || cfg.enabled !== true) return null;
-  const maxAgeDays = Number(cfg.maxAgeDays) > 0 ? Number(cfg.maxAgeDays) : 2;
-  const last = tmBackupCache.lastBackup; // valeur en cache (rafraîchie par le scheduler)
-  if (!last) return '  ⚠️ Time Machine : aucune sauvegarde détectée';
-  const stale = (Date.now() - last.getTime()) > maxAgeDays * 86400000;
-  return `  ${stale ? '⚠️' : '✅'} Time Machine : dernière il y a ${formatBackupAge(last)}`;
+// ── Caféinate (empêche la mise en veille) ─────────────────────────────────────
+//
+// 'prevent-display-sleep' implique aussi 'prevent-app-suspension' côté Electron :
+// un seul blocker suffit pour reproduire `caffeinate -di` (écran + système éveillés).
+
+let caffeinateBlockerId = null;
+
+function isCaffeinateActive() {
+  return caffeinateBlockerId !== null && powerSaveBlocker.isStarted(caffeinateBlockerId);
+}
+
+function setCaffeinate(active) {
+  if (active === isCaffeinateActive()) return;
+  if (active) {
+    caffeinateBlockerId = powerSaveBlocker.start('prevent-display-sleep');
+  } else if (caffeinateBlockerId !== null) {
+    powerSaveBlocker.stop(caffeinateBlockerId);
+    caffeinateBlockerId = null;
+  }
+  pushCaffeinateState();
+  refreshTrayVisual();
 }
 
 // ── Panneau popover ───────────────────────────────────────────────────────────
@@ -449,6 +514,7 @@ let panelProcsTimer = null;
 // Cache mis à jour par le timer 1s de la tray — pushStats() le lit sans appeler getCpuLoad()
 let latestCpuPct = 0, latestMemPct = 0;
 let latestRamUsedMB = 0, latestRamFreeMB = 0, latestRamTotalMB = 0;
+let latestCpuLoad = 0; // 0–1, pour redessiner l'icône tray hors du tick 1s
 
 function createPanelWindow() {
   panelWindow = new BrowserWindow({
@@ -655,6 +721,7 @@ function pushStats() {
     ramUsedMB:  latestRamUsedMB,
     ramFreeMB:  latestRamFreeMB,
     ramTotalMB: latestRamTotalMB,
+    memPressure: memPressureLevel,
   });
 }
 
@@ -688,12 +755,18 @@ function pushTmStatus() {
   });
 }
 
+function pushCaffeinateState() {
+  if (!panelWindow?.webContents) return;
+  panelWindow.webContents.send('caffeinate:state', { active: isCaffeinateActive() });
+}
+
 function pushAll() {
   pushStats();
   pushProcs();
   pushFocusState();
   pushScheduler();
   pushTmStatus();
+  pushCaffeinateState();
 }
 
 // ── Handlers IPC ──────────────────────────────────────────────────────────────
@@ -739,6 +812,19 @@ function setupIpcHandlers() {
   });
 
   ipcMain.handle('open:schedule', () => { spawn('open', [getSchedulePath()]); return null; });
+
+  // Actions système déplacées de l'ancien menu clic-droit vers le panneau.
+  ipcMain.handle('system:activityMonitor', () => { spawn('open', ['-a', 'Activity Monitor']); return null; });
+  ipcMain.handle('system:quit',            () => { app.quit(); return null; });
+  ipcMain.handle('caffeinate:toggle', () => { setCaffeinate(!isCaffeinateActive()); return { active: isCaffeinateActive() }; });
+  ipcMain.handle('tm:purge', () => {
+    const { timemachinePurge } = loadConfig();
+    purgeTimemachineSnapshots(
+      timemachinePurge?.reclaimBytes ?? 100000000000,
+      timemachinePurge?.urgency ?? 4
+    );
+    return null;
+  });
 }
 
 // ── Tick principal ────────────────────────────────────────────────────────────
@@ -767,55 +853,12 @@ function startScheduler() {
     runRamThreshold(fresh.ramThreshold);
     runTimemachinePurge(fresh.timemachinePurge);
     runTimemachineAlert(fresh.timemachineAlert);
+    runMemoryPressureAlert(fresh.memoryPressureAlert, memPressureLevel);
   }, interval);
 
   // Tick immédiat
   runTimeScheduler(cfg.schedules);
   runTimemachineAlert(cfg.timemachineAlert); // renseigne le cache dès le démarrage
-}
-
-// ── Résumé pour le menu ───────────────────────────────────────────────────────
-
-function nextEventsLabel() {
-  const { schedules, ramThreshold, cpuThreshold, cycleRules, intervalSeconds, timemachinePurge } = loadConfig();
-  const lines = [];
-
-  if (timemachinePurge?.enabled && timemachinePurge?.time) {
-    const gb = Math.round((timemachinePurge.reclaimBytes ?? 100000000000) / 1e9);
-    lines.push(`  🧹 ${timemachinePurge.time}  purge snapshots TM (~${gb} Go, Touch ID)`);
-  }
-
-  for (const rule of cycleRules) {
-    if (!rule.app || !rule.everyMinutes) continue;
-    const lastKill = cycleLastKill.get(rule.app) ?? 0;
-    const nextInMin = Math.max(0, Math.round(rule.everyMinutes - (Date.now() - lastKill) / 60000));
-    lines.push(`  ↺ ${rule.app} toutes les ${rule.everyMinutes} min (prochain : ${nextInMin} min)`);
-  }
-
-  if (cpuThreshold?.app && cpuThreshold?.pct) {
-    const stateLabel = { watching: '👁 surveillance', triggered: '⏹ stoppée', restarting: '⏳ redémarrage' }[cpuThresholdState] ?? '';
-    lines.push(`  CPU > ${cpuThreshold.pct}% → relance ${cpuThreshold.app} (${stateLabel})`);
-  }
-
-  if (ramThreshold?.app && ramThreshold?.mb) {
-    const stateLabel = { watching: '👁 surveillance', triggered: '⏹ stoppée', restarting: '⏳ redémarrage' }[ramThresholdState] ?? '';
-    lines.push(`  RAM > ${ramThreshold.mb} MB → relance ${ramThreshold.app} (${stateLabel})`);
-  }
-
-  if (!schedules.length && !lines.length) return [`  Aucune règle définie`, `  Intervalle : ${intervalSeconds}s`];
-
-  const hhmm = currentHHMM();
-  const sorted = [...schedules]
-    .filter(r => r.app && r.action && r.time)
-    .sort((a, b) => {
-      const af = a.time >= hhmm ? a.time : '99:' + a.time;
-      const bf = b.time >= hhmm ? b.time : '99:' + b.time;
-      return af.localeCompare(bf);
-    })
-    .slice(0, 3)
-    .map(r => `  ${r.time}  ${r.action === 'open' ? '▶' : '■'}  ${r.app}`);
-
-  return [...lines, ...sorted, `  Intervalle : ${intervalSeconds}s`];
 }
 
 function getCpuLoad() {
@@ -877,21 +920,30 @@ function colorToRgb(hex) {
   return [parseInt(hex.slice(1,3),16), parseInt(hex.slice(3,5),16), parseInt(hex.slice(5,7),16)];
 }
 
-function createBarsIcon(cpuLoad, memLoad) {
+// Pression → hauteur/couleur de la barre RAM de l'icône (mêmes paliers que la jauge du panneau) :
+// un % de RAM utilisée élevé n'indique pas forcément un risque sur macOS (compression agressive),
+// alors que kern.memorystatus_vm_pressure_level reflète l'état réel du gestionnaire mémoire.
+const PRESSURE_FILL  = { normal: 0.33, warn: 0.66, critical: 1 };
+const PRESSURE_COLOR = { normal: '#00CC44', warn: '#FF8800', critical: '#FF2222' };
+
+function createBarsIcon(cpuLoad, memPressure = 'normal', caffeinate = false) {
   const size = 22;
   const barH = 16; // inner fill height (y 3–18)
   const cpuFill = Math.round(cpuLoad * barH);
-  const memFill = Math.round(memLoad * barH);
+  const memFill = Math.round((PRESSURE_FILL[memPressure] ?? PRESSURE_FILL.normal) * barH);
   const [cr, cg, cb] = colorToRgb(getColor(cpuLoad));
-  const [mr, mg, mb] = colorToRgb(getColor(memLoad));
+  const [mr, mg, mb] = colorToRgb(PRESSURE_COLOR[memPressure] ?? PRESSURE_COLOR.normal);
   const border = [160, 160, 160, 200];
   const bg     = [60, 60, 60, 80];
   const empty  = [0, 0, 0, 0];
+  const caffeineDot = [255, 214, 10, 255]; // --warn, seule couleur distincte du dégradé CPU/RAM
 
-  // CPU bar:  x 3–9,  RAM bar: x 12–18,  both y 2–19
+  // CPU bar:  x 3–9,  RAM bar (pression): x 12–18,  both y 2–19
+  // Pastille caféinate : coin haut-droit, hors des barres, visible seulement si active.
   const buf = createPNG(size, (x, y) => {
     const inCpu = x >= 3  && x <= 9  && y >= 2 && y <= 19;
     const inMem = x >= 12 && x <= 18 && y >= 2 && y <= 19;
+    const inCaffeineDot = caffeinate && x >= 19 && x <= 21 && y >= 0 && y <= 2;
 
     if (inCpu) {
       if (x === 3 || x === 9 || y === 2 || y === 19) return border;
@@ -901,113 +953,21 @@ function createBarsIcon(cpuLoad, memLoad) {
       if (x === 12 || x === 18 || y === 2 || y === 19) return border;
       return y >= (19 - memFill) ? [mr, mg, mb, 255] : bg;
     }
+    if (inCaffeineDot) return caffeineDot;
     return empty;
   });
   return nativeImage.createFromBuffer(buf);
 }
 
-function basename(path) {
-  return path.split('/').pop();
-}
-
-function getTopCpuProcesses() {
-  try {
-    const out = execSync(
-      "ps -A -o %cpu=,comm= | sort -rn | head -6",
-      { timeout: 900 }
-    ).toString().trim();
-    return out.split('\n').map(line => {
-      const match = line.trim().match(/^([\d.,]+)\s+(.+\S)/);
-      if (!match) return null;
-      const pct = parseFloat(match[1].replace(',', '.'));
-      return pct > 0 ? { name: basename(match[2]), pct } : null;
-    }).filter(Boolean).slice(0, 3);
-  } catch {
-    return [];
-  }
-}
-
-function getTopMemProcesses() {
-  try {
-    const out = execSync(
-      "ps -A -o rss=,comm= | sort -rn | head -3",
-      { timeout: 900 }
-    ).toString().trim();
-    return out.split('\n').map(line => {
-      const match = line.trim().match(/^(\d+)\s+(.+\S)/);
-      return match ? { name: basename(match[2]), mb: Math.round(parseInt(match[1]) / 1024) } : null;
-    }).filter(Boolean);
-  } catch {
-    return [];
-  }
-}
-
-function updateMenu(topCpu, topMem, cpuPct, memPct) {
-  const cpuItems = topCpu.length
-    ? topCpu.map((p, i) => ({ label: `  ${i + 1}. ${p.name}  (${p.pct.toFixed(1)}%)`, enabled: false }))
-    : [{ label: '  —', enabled: false }];
-
-  const memItems = topMem.length
-    ? topMem.map((p, i) => ({ label: `  ${i + 1}. ${p.name}  (${p.mb} MB)`, enabled: false }))
-    : [{ label: '  —', enabled: false }];
-
-  const scheduleLines = nextEventsLabel().map(l => ({ label: l, enabled: false }));
-
-  const cfg = loadConfig();
-  const tmStatus = timemachineStatusLabel(cfg.timemachineAlert);
-  const tmItems = tmStatus
-    ? [{ type: 'separator' }, { label: tmStatus, enabled: false }]
-    : [];
-
-  const profiles     = loadFocusProfiles();
-  const profileNames = Object.keys(profiles);
-  let focusItems;
-  if (!profileNames.length) {
-    focusItems = [{ label: '⚡ Focus (ouvrir MacMonitor pour créer un profil)', enabled: false }];
-  } else if (focusState.active) {
-    const parts = [];
-    if (focusState.closedApps.length)    parts.push(`${focusState.closedApps.length} app(s)`);
-    if (focusState.bootedDaemons.length) parts.push(`${focusState.bootedDaemons.length} daemon(s)`);
-    focusItems = [
-      { label: `■ Focus actif : « ${focusState.profileName} » — ${parts.join(', ')}`, enabled: false },
-      { label: '↩ Désactiver le mode focus', click: () => deactivateProfile() },
-    ];
-  } else {
-    focusItems = profileNames.map(name => ({
-      label: `⚡ ${name}`,
-      click: () => activateProfile(name),
-    }));
-  }
-
-  const menu = Menu.buildFromTemplate([
-    { label: `CPU: ${cpuPct}%   RAM: ${memPct}%`, enabled: false },
-    { type: 'separator' },
-    { label: 'Top CPU', enabled: false },
-    ...cpuItems,
-    { type: 'separator' },
-    { label: 'Top RAM', enabled: false },
-    ...memItems,
-    { type: 'separator' },
-    { label: 'Horaires programmés', enabled: false },
-    ...scheduleLines,
-    { label: '  Modifier les horaires…', click: () => spawn('open', [getSchedulePath()]) },
-    ...tmItems,
-    { type: 'separator' },
-    ...focusItems,
-    { type: 'separator' },
-    { label: 'Purger les snapshots Time Machine (Touch ID)…', click: () => {
-        const { timemachinePurge } = loadConfig();
-        purgeTimemachineSnapshots(
-          timemachinePurge?.reclaimBytes ?? 100000000000,
-          timemachinePurge?.urgency ?? 4
-        );
-      } },
-    { type: 'separator' },
-    { label: 'Ouvrir le Moniteur d\'activité', click: () => spawn('open', ['-a', 'Activity Monitor']) },
-    { type: 'separator' },
-    { label: 'Quit', click: () => app.quit() }
-  ]);
-  tray.setContextMenu(menu);
+/** Redessine l'icône tray immédiatement (hors tick 1s), ex. juste après un toggle caféinate */
+function refreshTrayVisual() {
+  if (!tray) return;
+  tray.setImage(createBarsIcon(latestCpuLoad, memPressureLevel, isCaffeinateActive()));
+  tray.setToolTip(
+    `MacMonitor  CPU: ${latestCpuPct}%  RAM: ${latestMemPct}%`
+    + (isCaffeinateActive() ? '  ☕ éveillé' : '')
+    + (memPressureLevel === 'critical' ? '  🔴 mémoire critique' : '')
+  );
 }
 
 app.whenReady().then(() => {
@@ -1022,19 +982,13 @@ app.whenReady().then(() => {
   // Establish a baseline CPU reading
   getCpuLoad();
 
-  tray = new Tray(createBarsIcon(0, 0));
+  tray = new Tray(createBarsIcon(0, 'normal'));
   tray.setToolTip('MacMonitor — chargement…');
 
-  // Clic gauche → panneau popover
-  tray.on('click', () => togglePanel());
-
-  // Clic droit → menu contextuel compact
-  tray.on('right-click', () => {
-    const topCpu = getTopCpuProcesses();
-    const topMem = getTopMemProcesses();
-    updateMenu(topCpu, topMem, latestCpuPct, latestMemPct);
-    tray.popUpContextMenu();
-  });
+  // Panneau unique : n'importe quel clic (gauche ou droit) ouvre/ferme le popover.
+  // Toutes les fonctions de l'app vivent désormais dans ce panneau.
+  tray.on('click',       () => togglePanel());
+  tray.on('right-click', () => togglePanel());
 
   // Panneau, IPC, carte des LaunchAgents
   setupIpcHandlers();
@@ -1047,7 +1001,9 @@ app.whenReady().then(() => {
   startScheduler();
 
   // Mise à jour icône, tooltip et cache stats — source unique de getCpuLoad()
+  let tickCount = 0;
   setInterval(() => {
+    tickCount++;
     const cpuLoad = getCpuLoad();
     const total   = os.totalmem();
     const free    = os.freemem();
@@ -1058,12 +1014,24 @@ app.whenReady().then(() => {
     latestRamUsedMB = Math.round((total - free) / 1024 / 1024);
     latestRamFreeMB = Math.round(free / 1024 / 1024);
     latestRamTotalMB = Math.round(total / 1024 / 1024);
+    latestCpuLoad   = cpuLoad;
 
-    tray.setImage(createBarsIcon(cpuLoad, memLoad));
-    tray.setToolTip(`MacMonitor  CPU: ${latestCpuPct}%  RAM: ${latestMemPct}%`);
+    // Un tick sur deux (~2s) : sysctl est bon marché mais inutile de le spawn chaque seconde.
+    if (tickCount % 2 === 0) memPressureLevel = readMemoryPressureLevel();
+
+    refreshTrayVisual();
 
     if (panelWindow?.isVisible()) pushStats();
   }, 1000);
+});
+
+app.on('before-quit', () => {
+  // Arrêt explicite : macOS libère l'assertion à la mort du process de toute façon,
+  // mais on ne veut pas dépendre de ce comportement implicite.
+  if (caffeinateBlockerId !== null) {
+    powerSaveBlocker.stop(caffeinateBlockerId);
+    caffeinateBlockerId = null;
+  }
 });
 
 app.on('window-all-closed', () => {

@@ -1,15 +1,15 @@
-# MacMonitor — Guide utilisateur v2.0.1
+# MacMonitor — Guide utilisateur v2.1.0
 
-**Date :** 2026-08-21  
-**Version :** 2.0.1
+**Date :** 2026-09-18  
+**Version :** 2.1.0
 
 ---
 
 ## Présentation
 
-MacMonitor est une application macOS qui vit dans la barre de menu. Elle affiche en temps réel la charge CPU et la RAM, permet de gérer les processus (fermer, suspendre, reprendre), et propose des profils Focus pour libérer des ressources avant une opération intensive (génération LLM locale, rendu vidéo, compilation…).
+MacMonitor est une application macOS qui vit dans la barre de menu. Elle affiche en temps réel la charge CPU, la pression mémoire et permet de gérer les processus (fermer, suspendre, reprendre), d'empêcher la mise en veille (Caféinate), et propose des profils Focus pour libérer des ressources avant une opération intensive (génération LLM locale, rendu vidéo, compilation…).
 
-> **Nouveau en 2.0.1 :** correction du mode Focus — une application ne peut plus être relancée automatiquement (par un seuil CPU/RAM ou une règle cyclique) pendant qu'un profil Focus est actif. Voir [Activer / Désactiver un profil](#activer--désactiver-un-profil).
+> **Nouveau en 2.1.0 :** [Caféinate](#caféinate) (empêche la mise en veille) et [alerte de pression mémoire](#pression-mémoire) (notification + bip système avant qu'une app ne soit tuée ou que le système gèle). Le menu contextuel clic-droit a été supprimé : toutes les actions vivent désormais dans le panneau.
 
 ---
 
@@ -29,17 +29,19 @@ L'application se lance automatiquement à chaque connexion (configuré via `app.
 ### Icône menubar
 
 L'icône affiche deux barres verticales colorées :
-- **Barre gauche** : charge CPU globale
-- **Barre droite** : RAM utilisée
+- **Barre gauche** : charge CPU globale — vert (< 40 %) → orange (40–70 %) → rouge (> 70 %)
+- **Barre droite** : **pression mémoire** (pas le % de RAM brut) — remplissage au tiers/deux tiers/plein et couleur verte/orange/rouge selon Normale / Attention / Critique. Voir [Pression mémoire](#pression-mémoire).
 
-Couleur : vert (< 40 %) → orange (40–70 %) → rouge (> 70 %).
+Deux pastilles optionnelles apparaissent aux coins de l'icône :
+- **Jaune, en haut à droite** : le mode [Caféinate](#caféinate) est actif.
+- (la barre RAM passe entièrement rouge en cas de pression mémoire critique — pas besoin de pastille séparée)
 
-Le tooltip affiche les pourcentages exacts : `MacMonitor  CPU: 42%  RAM: 61%`.
+Le tooltip affiche : `MacMonitor  CPU: 42%  RAM: 61%`, complété par `☕ éveillé` et/ou `🔴 mémoire critique` selon l'état.
 
 | Action | Résultat |
 |---|---|
 | **Clic gauche** | Ouvre / ferme le panneau principal |
-| **Clic droit** | Menu contextuel compact |
+| **Clic droit** | Ouvre / ferme le panneau principal (identique au clic gauche) |
 
 ---
 
@@ -49,15 +51,21 @@ Le panneau s'ouvre sous l'icône. Il se ferme automatiquement en cliquant en deh
 
 ### Barre d'en-tête
 
-Deux jauges horizontales CPU et RAM avec pourcentage en temps réel (mise à jour chaque seconde).
+Deux jauges horizontales, mises à jour chaque seconde :
+- **CPU** : % de charge globale.
+- **RAM** : affiche la **pression mémoire** (Normale / Attention / Critique), pas le % brut — voir [Pression mémoire](#pression-mémoire). Un anneau orange/rouge apparaît autour de la jauge en cas d'attention/criticité, et pulse en rouge si critique.
 
 Si un profil Focus est actif, une pastille bleue `⚡ NomDuProfil ✕` apparaît à droite — cliquer sur ✕ désactive le profil et restaure les applications.
+
+Bouton **☕** à l'extrême droite : voir [Caféinate](#caféinate).
 
 ---
 
 ### Onglet Aperçu
 
-Quatre tuiles : CPU %, RAM %, RAM utilisée, RAM libre.
+Quatre tuiles : CPU %, RAM %, RAM utilisée, RAM libre (les chiffres bruts, pour référence).
+
+Carte **Pression mémoire** : niveau Normale / Attention / Critique avec point coloré — voir [Pression mémoire](#pression-mémoire).
 
 Section **Mode Focus** : affiche le profil actif (apps fermées, daemons suspendus) et des boutons pour activer les profils disponibles, ou désactiver le profil en cours.
 
@@ -134,7 +142,54 @@ Ces daemons LaunchAgent peuvent être ajoutés aux profils Focus. Ils se trouven
 
 Affiche les règles du scheduler actif (horaires, cycles, seuils) et le statut Time Machine (dernière sauvegarde, prochaine purge).
 
-Lien **Modifier schedule.json →** pour ouvrir le fichier de configuration dans l'éditeur par défaut.
+- **Purger les snapshots (Touch ID)** — déclenche une purge manuelle des snapshots locaux Time Machine.
+- **Modifier schedule.json →** — ouvre le fichier de configuration dans l'éditeur par défaut.
+
+---
+
+### Pied de panneau
+
+Toujours visible en bas du panneau, quel que soit l'onglet actif :
+
+| Bouton | Action |
+|---|---|
+| **Moniteur d'activité** | Ouvre l'app macOS Moniteur d'activité |
+| **Quitter** | Ferme MacMonitor |
+
+---
+
+## Caféinate
+
+Empêche l'écran et le système de s'endormir (équivalent de `caffeinate -di`), utile pendant un rendu, un transfert ou une présentation.
+
+- **Activer/désactiver** : bouton ☕ dans l'en-tête du panneau.
+- **Visuel** : bouton jaune allumé (panneau) + pastille jaune en haut à droite de l'icône menubar + `☕ éveillé` dans le tooltip, tant que c'est actif.
+- Implémenté via `powerSaveBlocker` d'Electron — pas de processus externe, se désactive automatiquement à la fermeture de l'app.
+
+---
+
+## Pression mémoire
+
+Le % de RAM utilisée est trompeur sur macOS : le système compresse et met en cache agressivement, donc un taux élevé n'indique pas forcément un risque. MacMonitor lit à la place `kern.memorystatus_vm_pressure_level`, l'indicateur que macOS utilise lui-même en interne :
+
+| Niveau | Signification |
+|---|---|
+| **Normale** | RAM disponible, rien à signaler |
+| **Attention** | Compression/swap actifs — surveiller |
+| **Critique** | L'OS commence à tuer des processus — gel ou crash imminent si ça persiste |
+
+**Où le voir :**
+- Jauge RAM de l'en-tête (toujours visible)
+- Barre droite de l'icône menubar
+- Carte « Pression mémoire » dans l'onglet Aperçu
+
+**Alerte en cas de criticité** : notification macOS + bip système (`shell.beep()`, audible même en mode Ne pas déranger) + anneau pulsant rouge sur la jauge. Une seule alerte toutes les 3 minutes maximum, pour éviter le spam.
+
+**Configuration** (`schedule.json`) :
+```jsonc
+"memoryPressureAlert": { "enabled": true }
+```
+Passer `enabled` à `false` pour désactiver la notification et le bip (les indicateurs visuels restent actifs).
 
 ---
 
@@ -181,6 +236,10 @@ Situé dans `~/Library/Application Support/mac-monitor/schedule.json` (copié de
     "maxAgeDays": 2
   },
 
+  "memoryPressureAlert": {        // Notification + bip si pression mémoire critique
+    "enabled": true
+  },
+
   "focusProfiles": {              // Profils Focus (éditables dans le panneau)
     "LLM local": {
       "apps": ["Safari", "Slack", "Spotify"],
@@ -203,20 +262,6 @@ Situé dans `~/Library/Application Support/mac-monitor/schedule.json` (copié de
 
 ---
 
-## Clic droit — menu contextuel
-
-Accès rapide sans ouvrir le panneau :
-
-- **Top CPU / Top RAM** — 3 processus les plus gourmands
-- **Profils Focus** — liste pour activer directement un profil, ou désactiver le profil actif
-- **Horaires programmés** — résumé des prochaines règles
-- **Modifier les horaires…** — ouvre schedule.json
-- **Purger les snapshots Time Machine** — déclenche une purge manuelle (Touch ID requis)
-- **Ouvrir le Moniteur d'activité**
-- **Quit**
-
----
-
 ## Sécurité
 
 - Le panneau tourne avec `contextIsolation: true` et `nodeIntegration: false` — le code du renderer n'a pas accès direct à Node.js.
@@ -232,8 +277,9 @@ Accès rapide sans ouvrir le panneau :
 | Problème | Solution |
 |---|---|
 | L'icône n'apparaît pas | Vérifier que l'app n'est pas bloquée par Gatekeeper (`xattr -d com.apple.quarantine MacMonitor.app`) |
-| Le panneau ne s'ouvre pas | Cliquer gauche sur l'icône ; si ça ne répond pas, relancer depuis le menu clic droit → Quit |
+| Le panneau ne s'ouvre pas | Cliquer sur l'icône (gauche ou droit — identiques) ; si ça ne répond pas, forcer l'arrêt via Moniteur d'activité (`pkill -x MacMonitor`) et relancer |
 | Une app se relance pendant un Focus | Corrigé en v2.0.1 — vérifier que l'app installée est bien à jour (`MacMonitor.app` version 2.0.1) |
 | Un daemon ne se restaure pas | Son plist est introuvable dans `/System/Library/LaunchAgents` — le lancer manuellement ou redémarrer la session |
 | La purge TM échoue | Vérifier que la règle sudoers `cpumonitor-tmpurge` est en place (voir CHANGELOG v1.1.0) |
+| Pas de bip lors d'une alerte mémoire critique | Le bip utilise le son système natif (`shell.beep()`), indépendant des réglages de notifications — vérifier que le volume système n'est pas coupé |
 | `schedule.json` corrompu | Supprimer `~/Library/Application Support/mac-monitor/schedule.json` — un fichier par défaut est recréé au prochain démarrage |

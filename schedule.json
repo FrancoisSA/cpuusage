@@ -27,6 +27,9 @@
     "enabled": true,
     "maxAgeDays": 2
   },
+  "memoryPressureAlert": {
+    "enabled": true
+  },
   "focusMode": [],
   "focusModeDaemons": [
     "com.apple.suggestd",
