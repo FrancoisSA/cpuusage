@@ -1,6 +1,6 @@
 {
   "name": "mac-monitor",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "description": "macOS system monitor and process manager in the menubar",
   "main": "main.js",
   "scripts": {

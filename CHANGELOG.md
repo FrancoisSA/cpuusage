@@ -4,12 +4,12 @@ Toutes les modifications notables de MacMonitor (ex-CPU Monitor) sont consignée
 Format basé sur [Keep a Changelog](https://keepachangelog.com/fr/1.0.0/),
 versionnage [SemVer](https://semver.org/lang/fr/).
 
-## [Non publié]
+## [2.2.0] - 2026-12-04
 
 ### Ajouté
 
 - **Onglet Debloat** : intègre [mac-os-debloat](https://github.com/OleksandrKrupko/mac-os-debloat) (copie dans `prj-debloat/`, voir `prj-debloat/VENDOR.md`). Affiche l'état des services launchd Apple (`--status`), propose pour chaque niveau un **Aperçu** (`--dry-run`, sans droits) et **Appliquer** : Télémétrie, Équilibré, Total (`--disable-all`), Restaurer, Tout réactiver. `--disable-sip` n'est volontairement pas exposé.
-- Sécurité : l'application passe par le dialogue admin macOS (pas de règle sudoers NOPASSWD, qui donnerait root sur un script modifiable) ; confirmation native côté main (case à cocher obligatoire pour « Total ») ; empreinte SHA-256 du script vérifiée avant chaque exécution en root (`npm run debloat:pin` après toute mise à jour) ; le renderer n'envoie qu'une clé de niveau.
+- Sécurité : sans Touch ID configuré, l'application passe par le dialogue admin macOS ; le script exécuté en root est toujours une copie vérifiée (jamais le fichier modifiable de l'app sous une règle NOPASSWD) ; confirmation native côté main (case à cocher obligatoire pour « Total ») ; empreinte SHA-256 du script vérifiée avant chaque exécution en root (`npm run debloat:pin` après toute mise à jour) ; le renderer n'envoie qu'une clé de niveau.
 - `debloat.js` (module) et `tests/debloat.test.js` (`npm test`).
 - **Touch ID pour Debloat** (bouton « Activer » de l'onglet, mot de passe demandé une seule fois) : copie du script appartenant à root dans `/Library/PrivilegedHelperTools/` et règle `/etc/sudoers.d/macmonitor-debloat` limitée à 5 commandes exactes (Télémétrie, Équilibré, Total, Restaurer, Tout réactiver), contrôlée par `visudo -cf` avant mise en place. Ensuite MacMonitor demande Touch ID puis lance `sudo -n`. **Total** est inclus (sur demande), avec sa case de confirmation obligatoire ; un fichier repère `macmonitor-debloat.rules` signale des règles périmées. « Désactiver » retire tout. Compromis : un processus de la session pourrait lancer ces 5 commandes réversibles sans Touch ID.
 - Mode LLM : l'erreur de fermeture est affichée (autorisation Automatisation refusée, app en attente d'une réponse) ; `NSAppleEventsUsageDescription` ajouté au build pour que macOS puisse demander l'autorisation.
