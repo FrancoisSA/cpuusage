@@ -1,0 +1,50 @@
+{
+  "name": "@oleksandr_krupko/mac-os-debloat",
+  "version": "0.14.1",
+  "description": "Debloat your Mac from the terminal: disable 307 non-essential macOS launchd services (Siri, Apple Intelligence, telemetry, ads, unused Apple apps) plus Spotlight, and keep them off across reboots. Works with SIP on; turn SIP off from the menu to disable every label. One-key presets, fully reversible, zero deps. macOS Tahoe 26 and Golden Gate 27, Apple Silicon.",
+  "bin": {
+    "mac-os-debloat": "bin/cli.js",
+    "debloat": "bin/cli.js"
+  },
+  "files": [
+    "bin/cli.js",
+    "debloat",
+    "README.md",
+    "LICENSE"
+  ],
+  "os": ["darwin"],
+  "engines": {
+    "node": ">=14"
+  },
+  "homepage": "https://github.com/OleksandrKrupko/mac-os-debloat",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/OleksandrKrupko/mac-os-debloat.git"
+  },
+  "bugs": {
+    "url": "https://github.com/OleksandrKrupko/mac-os-debloat/issues"
+  },
+  "license": "MIT",
+  "author": "Oleksandr Krupko",
+  "keywords": [
+    "macos",
+    "tahoe",
+    "macos-tahoe",
+    "golden-gate",
+    "macos-27",
+    "apple-silicon",
+    "debloat",
+    "macos-debloat",
+    "launchctl",
+    "launchd",
+    "console",
+    "cli",
+    "tui",
+    "apple-intelligence",
+    "disable-siri",
+    "free-ram",
+    "privacy",
+    "performance",
+    "presets"
+  ]
+}

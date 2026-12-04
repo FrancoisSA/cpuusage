@@ -401,6 +401,147 @@ document.getElementById('btn-purge-tm').addEventListener('click', () => {
   api.purgeTimeMachine();
 });
 
+// ── Debloat ──────────────────────────────────────────────
+// Seule une clé de niveau part vers le main : arguments et confirmation y sont gérés.
+const dbBox = { status: document.getElementById('db-status'), levels: document.getElementById('db-levels'),
+                output: document.getElementById('db-output'), panel: document.getElementById('tab-debloat') };
+
+function dbShowOutput(text) {
+  dbBox.output.hidden = !text;
+  dbBox.output.textContent = text || '';   // textContent : la sortie n'est jamais interprétée comme HTML
+  if (text) dbBox.panel.scrollTo({ top: 0 }); // la sortie est en haut du panneau : on la ramène à l'écran
+}
+
+function dbRenderStatus(st) {
+  const rows = [
+    ['Services désactivés', `${st.disabled} / ${st.labelsPresent}`],
+    ['Actifs en ce moment', String(st.running)],
+    ['RAM récupérable (estimation)', fmtMB(st.reclaimableMb)],
+    ['Spotlight', st.spotlight],
+    ['SIP', st.sipEnabled ? 'activé' : 'désactivé'],
+    ['Démon de redémarrage', st.bootDaemon ? 'installé' : 'absent'],
+  ];
+  if (st.disabledButRunning > 0) rows.push(['Désactivés mais encore actifs', String(st.disabledButRunning)]);
+  dbBox.status.innerHTML = '<div class="ofc-title" style="margin-bottom:8px">État des services</div>' +
+    rows.map(([k, v]) => `<div class="tm-row"><span class="tm-key">${esc(k)}</span><span class="tm-val">${esc(v)}</span></div>`).join('');
+}
+
+function dbRenderLevels(levels) {
+  dbBox.levels.replaceChildren();
+  levels.forEach(l => {
+    const card = document.createElement('div');
+    card.className = 'db-level' + (l.danger ? ' danger' : '');
+    const head = document.createElement('div'); head.className = 'db-head';
+    const title = document.createElement('span'); title.className = 'db-title'; title.textContent = l.title;
+    const actions = document.createElement('div'); actions.className = 'db-actions';
+    if (l.dryRun) {
+      const prev = mkBtn('Aperçu', 'btn-sm btn-ghost');
+      prev.addEventListener('click', () => dbPreview(l.key));
+      actions.appendChild(prev);
+    }
+    const apply = mkBtn('Appliquer', 'btn-sm ' + (l.danger ? 'btn-danger' : 'btn-primary'));
+    apply.addEventListener('click', () => dbApply(l.key));
+    actions.appendChild(apply);
+    head.append(title, actions);
+    const desc = document.createElement('div'); desc.className = 'db-desc'; desc.textContent = l.desc;
+    card.append(head, desc);
+    dbBox.levels.appendChild(card);
+  });
+}
+
+let dbTouchIdAction = 'enable';
+function dbRenderTouchId(t) {
+  const btn = document.getElementById('db-touchid-btn');
+  const title = document.getElementById('db-touchid-title');
+  const desc = document.getElementById('db-touchid-desc');
+  if (!t || !t.available) {
+    title.textContent = 'Touch ID indisponible'; btn.hidden = true;
+    desc.textContent = 'Ce Mac ne propose pas Touch ID : le mot de passe administrateur est demandé.';
+    return;
+  }
+  btn.hidden = false;
+  if (t.installed && t.current) {
+    title.textContent = 'Touch ID : activé'; btn.textContent = 'Désactiver'; dbTouchIdAction = 'disable';
+    desc.textContent = 'Tous les niveaux se confirment au doigt, Total compris (avec sa case de confirmation).';
+  } else {
+    title.textContent = t.installed ? 'Touch ID : à mettre à jour' : 'Touch ID : non configuré';
+    btn.textContent = t.installed ? 'Réactiver' : 'Activer'; dbTouchIdAction = 'enable';
+    desc.textContent = 'Configuration unique, avec votre mot de passe : copie du script réservée à root et règle sudoers limitée à ces 5 commandes exactes.';
+  }
+}
+
+document.getElementById('db-touchid-btn').addEventListener('click', async () => {
+  dbBox.panel.classList.add('db-busy');
+  dbShowOutput('En attente de l’authentification…');
+  try {
+    const res = await api.debloatTouchId(dbTouchIdAction);
+    dbShowOutput(res.cancelled ? 'Annulé.' : (res.ok ? 'Fait.' : res.output));
+    if (res.touchId) dbRenderTouchId(res.touchId);
+  } finally { dbBox.panel.classList.remove('db-busy'); }
+});
+
+async function dbLoad() {
+  const info = await api.debloatInfo();
+  dbRenderLevels(info.levels);
+  if (info.ok) { dbRenderStatus(info.status); dbRenderTouchId(info.touchId); }
+  else dbBox.status.innerHTML = `<div class="empty-msg">${esc(info.error)}</div>`;
+  llmLoad();
+}
+
+async function dbPreview(key) {
+  dbBox.panel.classList.add('db-busy');
+  dbShowOutput('Calcul de l’aperçu…');
+  try { dbShowOutput((await api.debloatPreview(key)).output); }
+  finally { dbBox.panel.classList.remove('db-busy'); }
+}
+
+async function dbApply(key) {
+  dbBox.panel.classList.add('db-busy');
+  dbShowOutput('En attente de l’authentification…');
+  try {
+    const res = await api.debloatApply(key);
+    dbShowOutput(res.cancelled ? 'Annulé.' : res.output);
+    if (res.status) dbRenderStatus(res.status);
+  } finally { dbBox.panel.classList.remove('db-busy'); }
+}
+
+async function llmRun(fn, fmt) {
+  dbBox.panel.classList.add('db-busy');
+  try { dbShowOutput(fmt(await fn())); } finally { dbBox.panel.classList.remove('db-busy'); }
+}
+document.getElementById('llm-close').addEventListener('click', () => llmRun(api.llmClose, r => r.message).then(llmLoad));
+document.getElementById('llm-reopen').addEventListener('click', () => llmRun(api.llmReopen, r => r.message).then(llmLoad));
+
+// Liste dynamique « Garder » : une case par app ouverte ; le main valide et enregistre.
+function llmRenderList(view) {
+  const box = document.getElementById('llm-list');
+  if (!view.ok) { box.innerHTML = `<div class="empty-msg">${esc(view.error)}</div>`; return; }
+  box.replaceChildren();
+  for (const r of view.rows) {
+    const row = document.createElement('label');
+    // Case = « Fermer » : cochée pour les apps qui seront fermées (le main stocke l'inverse, « garder »).
+    row.className = 'llm-row' + (r.keep ? ' kept' : '');
+    const cb = document.createElement('input');
+    cb.type = 'checkbox'; cb.checked = !r.keep; cb.disabled = r.locked;
+    cb.title = r.locked ? 'Toujours gardée' : 'Fermer cette app (Fermer et Total)';
+    cb.addEventListener('change', async () => {
+      const res = await api.llmSetKeep(r.bundleId, !cb.checked);
+      if (!res.ok) dbShowOutput(res.error);
+      llmRenderList(res.ok ? res : await api.llmKeepView());
+    });
+    const name = document.createElement('span'); name.className = 'llm-name'; name.textContent = r.name;
+    const tag = document.createElement('span'); tag.className = 'llm-tag';
+    tag.textContent = r.locked ? 'toujours gardée' : r.keep ? 'gardée' : (r.category ?? '');
+    row.append(cb, name, tag);
+    box.appendChild(row);
+  }
+  if (view.rows.length === 0) box.innerHTML = '<div class="empty-msg">Aucune app ouverte</div>';
+}
+async function llmLoad() { llmRenderList(await api.llmKeepView()); }
+
+document.querySelector('.tab[data-tab="debloat"]').addEventListener('click', dbLoad);
+document.getElementById('db-refresh').addEventListener('click', dbLoad);
+
 // ── Actions système (pied de panneau) ────────────────────
 document.getElementById('btn-activity').addEventListener('click', () => api.openActivityMonitor());
 document.getElementById('btn-quit').addEventListener('click', () => api.quit());

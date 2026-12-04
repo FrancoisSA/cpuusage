@@ -33,4 +33,16 @@ contextBridge.exposeInMainWorld('api', {
   purgeTimeMachine:    () => ipcRenderer.invoke('tm:purge'),
   quit:                () => ipcRenderer.invoke('system:quit'),
   caffeinateToggle:    () => ipcRenderer.invoke('caffeinate:toggle'),
+
+  // Debloat : état, aperçu (sans root) et application (dialogue admin macOS)
+  debloatInfo:    ()      => ipcRenderer.invoke('debloat:info'),
+  debloatPreview: (level) => ipcRenderer.invoke('debloat:preview', { level }),
+  debloatApply:   (level) => ipcRenderer.invoke('debloat:apply',   { level }),
+  debloatTouchId: (action) => ipcRenderer.invoke('debloat:touchid', { action }),
+
+  // Mode LLM : fermer les apps inutiles (liste calculée côté main)
+  llmKeepView: ()               => ipcRenderer.invoke('llm:keepView'),
+  llmSetKeep:  (bundleId, keep) => ipcRenderer.invoke('llm:setKeep', { bundleId, keep }),
+  llmClose:   () => ipcRenderer.invoke('llm:close'),
+  llmReopen:  () => ipcRenderer.invoke('llm:reopen'),
 });
