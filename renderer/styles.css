@@ -177,7 +177,7 @@ input:focus, textarea:focus, select:focus { border-color: var(--accent); }
   flex-shrink: 0;
 }
 .tab {
-  padding: 8px 12px;
+  padding: 8px 9px;
   font-size: 12px;
   font-weight: 500;
   color: var(--text2);
@@ -572,3 +572,38 @@ input:focus, textarea:focus, select:focus { border-color: var(--accent); }
 .foot-btn + .foot-btn { border-left: 1px solid var(--border); }
 .foot-btn:hover        { background: var(--surface); color: var(--text); }
 .foot-btn.danger:hover { color: var(--danger); }
+
+/* ── Debloat ────────────────────────────────────────────── */
+.db-levels { display: flex; flex-direction: column; gap: 8px; margin-bottom: 10px; }
+.db-level {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--accent);
+  border-radius: var(--radius);
+  padding: 8px 10px;
+}
+.db-level.danger { border-left-color: var(--danger); }
+.db-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.db-title { font-size: 13px; font-weight: 600; }
+.db-desc { color: var(--text2); font-size: 11px; margin: 4px 0 6px; line-height: 1.35; }
+.db-actions { display: flex; gap: 6px; }
+.db-output {
+  background: var(--surface2);
+  border-radius: var(--radius-sm);
+  padding: 8px;
+  margin: 0 0 10px;
+  font-size: 11px;
+  max-height: 140px;
+  overflow: auto;
+  white-space: pre-wrap;
+  word-break: break-all;
+  user-select: text;
+}
+.db-busy button { opacity: 0.5; pointer-events: none; }
+.llm-list { display: flex; flex-direction: column; gap: 2px; margin-top: 6px; }
+.llm-row { display: flex; align-items: center; gap: 8px; font-size: 12px; padding: 3px 2px; border-radius: var(--radius-sm); }
+.llm-row:hover { background: var(--surface2); }
+.llm-row input { margin: 0; }
+.llm-row .llm-name { flex: 1; }
+.llm-row.kept .llm-name { color: var(--text2); }
+.llm-row .llm-tag { color: var(--text3); font-size: 11px; }

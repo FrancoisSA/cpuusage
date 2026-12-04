@@ -1,11 +1,13 @@
 {
   "name": "mac-monitor",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "description": "macOS system monitor and process manager in the menubar",
   "main": "main.js",
   "scripts": {
     "start": "electron .",
-    "dist": "electron-builder --mac"
+    "dist": "electron-builder --mac",
+    "test": "node --test \"tests/*.test.js\"",
+    "debloat:pin": "node scripts/pin-debloat.js"
   },
   "build": {
     "appId": "com.francoissalazar.macmonitor",
@@ -13,13 +15,26 @@
     "mac": {
       "category": "public.app-category.utilities",
       "target": "dir",
-      "icon": "icon.icns"
+      "icon": "icon.icns",
+      "extendInfo": {
+        "NSAppleEventsUsageDescription": "MacMonitor ferme proprement les apps inutiles (mode LLM) et liste les apps ouvertes."
+      }
     },
     "files": [
       "main.js",
       "preload.js",
+      "debloat.js",
+      "llmapps.js",
+      "logger.js",
+      "levelflow.js",
       "schedule.json",
       "renderer/**"
+    ],
+    "extraResources": [
+      {
+        "from": "prj-debloat/debloat",
+        "to": "debloat/debloat"
+      }
     ]
   },
   "devDependencies": {

@@ -1,9 +1,15 @@
-const { app, Tray, nativeImage, shell, systemPreferences, Notification, BrowserWindow, ipcMain, powerSaveBlocker } = require('electron');
+const { app, Tray, nativeImage, shell, systemPreferences, Notification, BrowserWindow, ipcMain, powerSaveBlocker, dialog } = require('electron');
 const os = require('os');
 const fs = require('fs');
 const path = require('path');
 const { execSync, spawn, spawnSync } = require('child_process');
 const zlib = require('zlib');
+const debloat = require('./debloat');
+const llmapps = require('./llmapps');
+const levelflow = require('./levelflow');
+const logger = require('./logger');
+// Toutes les erreurs déjà émises par console.error (modules compris) vont aussi au journal.
+console.error = (...args) => logger.error(args.map(String).join(' '));
 
 // CRC32 table for PNG chunk checksums
 const crcTable = new Uint32Array(256);
@@ -103,11 +109,12 @@ function loadConfig() {
       timemachinePurge: raw.timemachinePurge ?? null,
       timemachineAlert: raw.timemachineAlert ?? null,
       memoryPressureAlert: raw.memoryPressureAlert ?? { enabled: true },
+      llmKeepApps: Array.isArray(raw.llmKeepApps) ? raw.llmKeepApps : null, // null = liste par défaut
     };
   } catch {
     return {
       intervalSeconds: 30, ramThreshold: null, cpuThreshold: null, schedules: [], cycleRules: [],
-      timemachinePurge: null, timemachineAlert: null, memoryPressureAlert: { enabled: true },
+      timemachinePurge: null, timemachineAlert: null, memoryPressureAlert: { enabled: true }, llmKeepApps: null,
     };
   }
 }
@@ -137,11 +144,17 @@ function runTimeScheduler(schedules) {
     const key = `${today}|${rule.time}|${rule.app}|${rule.action}`;
     if (rule.time === hhmm && !firedToday.has(key)) {
       firedToday.add(key);
-      if (rule.action === 'open')  spawn('open',  ['-a', rule.app]);
+      if (rule.action === 'open' && !autoLaunchBlocked()) spawn('open', ['-a', rule.app]);
       if (rule.action === 'close') spawn('pkill', ['-x', rule.app]);
     }
   }
 }
+
+// Mode LLM actif : des apps ont été fermées pour libérer la RAM. Tant qu'il dure, le
+// scheduler ne doit PAS les rouvrir (ex. Insync à 08:00 ou après un seuil CPU).
+// Il prend fin avec « Rouvrir » ou à la fermeture de MacMonitor.
+let llmModeActive = false;
+const autoLaunchBlocked = () => llmModeActive || focusState.active;
 
 // ── Redémarrages différés ─────────────────────────────────────────────────────
 //
@@ -160,7 +173,7 @@ const pendingRestarts = new Set();
 function scheduleRestart(delayMs, onFire) {
   const t = setTimeout(() => {
     pendingRestarts.delete(t);
-    if (focusState.active) return; // mode Focus : on n'auto-relance pas
+    if (autoLaunchBlocked()) return; // mode Focus / mode LLM : on n'auto-relance pas
     onFire();
   }, delayMs);
   pendingRestarts.add(t);
@@ -188,7 +201,10 @@ function runCycleRules(cycleRules) {
     const { app, everyMinutes = 60, restartAfterMinutes = 2 } = rule;
     if (!app || !everyMinutes) continue;
 
-    const lastKill = cycleLastKill.get(app) ?? 0;
+    // Premier passage : le cycle part du lancement de MacMonitor. Avant, l'absence
+    // d'historique (0) déclenchait un kill + relance de l'app à CHAQUE démarrage.
+    if (!cycleLastKill.has(app)) cycleLastKill.set(app, now);
+    const lastKill = cycleLastKill.get(app);
     const elapsed = (now - lastKill) / 60000; // en minutes
 
     if (elapsed >= everyMinutes) {
@@ -664,6 +680,24 @@ function loadFocusProfiles() {
   } catch { return {}; }
 }
 
+/**
+ * Enregistre une clé dans schedule.json sans toucher aux autres.
+ * @param {string} key
+ * @param {*} value
+ * @returns {Promise<void>}
+ * @throws si le fichier est illisible ou non inscriptible
+ */
+async function saveConfigKey(key, value) {
+  const p = getSchedulePath();
+  try {
+    const raw = JSON.parse(await fs.promises.readFile(p, 'utf8'));
+    raw[key] = value;
+    await fs.promises.writeFile(p, JSON.stringify(raw, null, 2));
+  } catch (err) {
+    throw new Error(`[config] Sauvegarde de ${key} impossible: ${err.message}`);
+  }
+}
+
 function saveFocusProfiles(profiles) {
   try {
     const p   = getSchedulePath();
@@ -777,6 +811,102 @@ function pushAll() {
 const LABEL_RE = /^[a-zA-Z0-9._-]+$/;
 const isValidLabel = (l) => typeof l === 'string' && LABEL_RE.test(l);
 
+/** Touch ID dispo sur ce Mac ET variante root installée et à jour. */
+async function getTouchIdInfo() {
+  const state = await debloat.getTouchIdState(os.userInfo().username);
+  const available = !!(systemPreferences.canPromptTouchID && systemPreferences.canPromptTouchID());
+  return { available, installed: state.installed, current: state.current };
+}
+async function canUseTouchId(def) {
+  if (!def.touchId) return false;
+  const t = await getTouchIdInfo();
+  return t.available && t.installed && t.current;
+}
+
+/**
+ * Dépendances réelles de levelflow.runLevel (les tests en injectent des factices).
+ * La confirmation est faite ici, côté main : un renderer compromis ne peut pas la sauter.
+ */
+function levelDeps() {
+  const user = { uid: process.getuid(), gid: process.getgid(), home: os.homedir() };
+  return {
+    log: logger,
+    confirm: async (def, apps) => {
+      const touch = await canUseTouchId(def);
+      const r = await dialog.showMessageBox({
+        type: 'warning', buttons: ['Annuler', 'Appliquer'], defaultId: 0, cancelId: 0,
+        message: `Debloat — niveau « ${def.title} »`,
+        detail: def.desc + '\n\n' + (touch ? 'Touch ID sera demandé. ' : 'Un mot de passe administrateur sera demandé. ')
+              + 'Réversible avec « Restaurer » ou « Tout réactiver ».'
+              + (apps.length ? `\n\nApps qui seront fermées (${apps.length}) :\n${describeApps(apps)}` : ''),
+        checkboxLabel: def.danger ? 'Je comprends que iCloud, l’App Store et les mises à jour macOS cesseront de fonctionner' : undefined,
+      });
+      return r.response === 1 && (!def.danger || r.checkboxChecked);
+    },
+    canUseTouchId,
+    promptTouchId: (def) => systemPreferences.promptTouchID(`appliquer le niveau « ${def.title} » de Debloat`),
+    applyTouchId: (level) => debloat.applyLevelTouchId(level, os.userInfo().username),
+    applyAdmin: (level) => debloat.applyLevel(getDebloatScript(), level, user),
+    getStatus: () => debloat.getStatus(getDebloatScript()),
+    listAppsToClose,
+    closeApps: closeUselessApps,
+  };
+}
+
+/** Vue de la liste dynamique : apps candidates ouvertes, triées, avec « garder » ou non. */
+async function keepView() {
+  const { toClose, kept } = llmapps.computeCloseList(await llmapps.listRunningApps(), loadConfig().llmKeepApps);
+  const row = (keep) => (a) => ({ bundleId: a.bundleId, name: a.name, category: a.category, keep, locked: a.locked });
+  const rows = [...kept.map(row(true)), ...toClose.map(row(false))]
+    .sort((a, b) => Number(b.locked) - Number(a.locked) || a.name.localeCompare(b.name, 'fr'));
+  return { rows, toCloseCount: toClose.length, reopenable: llmClosedApps.map(a => a.name) };
+}
+
+/** Apps à fermer (liste calculée ici, jamais fournie par le renderer). */
+async function listAppsToClose() {
+  return llmapps.computeCloseList(await llmapps.listRunningApps(), loadConfig().llmKeepApps).toClose;
+}
+const describeApps = (apps) => apps.map(a => '• ' + a.name + (a.category ? ` (${a.category})` : '')).join('\n');
+
+/**
+ * Ferme les apps (fermeture douce), mémorise celles qui se sont fermées pour « Rouvrir »
+ * et bloque le relancement automatique tant que le mode LLM dure.
+ * @param {object[]} toClose apps issues de computeCloseList
+ * @returns {Promise<string>} résumé lisible
+ */
+async function closeUselessApps(toClose) {
+  const { closed, stillOpen } = await llmapps.closeApps(toClose);
+  const running = await llmapps.listRunningApps().catch((e) => { logger.warn('[llmapps] ' + e.message); return null; });
+  logger.info(`[llmapps] fermées: ${closed.map(a => a.name).join(', ') || '—'} ; restées: ${stillOpen.map(a => a.name).join(', ') || '—'}`);
+  // Démons root rattachés (isdaemon d'Insync) : arrêtés si leur app vient d'être fermée
+  // OU n'est pas ouverte (le démon tourne aussi sans l'app), sauf app protégée ou restée ouverte.
+  const keep = new Set(llmapps.effectiveKeepList(loadConfig().llmKeepApps));
+  const stillRunning = new Set(stillOpen.map(a => a.bundleId));
+  const daemonIds = Object.keys(debloat.COMPANION_DAEMONS).filter(id => !keep.has(id) && !stillRunning.has(id)
+    && (closed.some(a => a.bundleId === id) || !(running ?? []).some(a => a.bundleId === id)));
+  const daemons = await debloat.stopCompanionDaemons(daemonIds);
+  llmStoppedDaemons = [...new Set([...llmStoppedDaemons, ...daemons.stopped])];
+  const daemonNames = daemons.stopped.map(id => debloat.COMPANION_DAEMONS[id].name);
+  logger.info(`[llmapps] démons arrêtés: ${daemonNames.join(', ') || '—'} ; échecs: ${daemons.failed.map(f => f.name).join(', ') || '—'}`);
+  const daemonMsg = (daemonNames.length ? ` Démons arrêtés : ${daemonNames.join(', ')}.` : '')
+    + daemons.failed.map(f => ` ${f.name} NON arrêté : ${f.error}.`).join('');
+  llmClosedApps = [...llmClosedApps.filter(a => !closed.some(c => c.bundleId === a.bundleId)), ...closed];
+  if (llmClosedApps.length > 0) llmModeActive = true;
+  return `${closed.length} app(s) fermée(s)` + (stillOpen.length
+    ? ` ; restées ouvertes : ${stillOpen.map(a => a.name).join(', ')} (document non enregistré ou app qui refuse de quitter).`
+    : '.') + daemonMsg;
+}
+
+let llmStoppedDaemons = []; // bundle ids dont le démon root a été arrêté (relancé par Rouvrir)
+let llmClosedApps = []; // apps fermées par le mode LLM, pour « Rouvrir »
+
+/** Chemin du script debloat : dans Resources une fois packagé (asar illisible hors Electron). */
+function getDebloatScript() {
+  return app.isPackaged
+    ? path.join(process.resourcesPath, 'debloat', 'debloat')
+    : path.join(__dirname, 'prj-debloat', 'debloat');
+}
+
 function setupIpcHandlers() {
   ipcMain.handle('data:request', () => { pushAll(); return null; });
 
@@ -817,6 +947,93 @@ function setupIpcHandlers() {
   ipcMain.handle('system:activityMonitor', () => { spawn('open', ['-a', 'Activity Monitor']); return null; });
   ipcMain.handle('system:quit',            () => { app.quit(); return null; });
   ipcMain.handle('caffeinate:toggle', () => { setCaffeinate(!isCaffeinateActive()); return { active: isCaffeinateActive() }; });
+  // ── Debloat (mac-os-debloat) ────────────────────────────────────────────────
+  // Le renderer n'envoie qu'une clé de niveau ; les arguments de ligne de commande
+  // sont figés dans debloat.js. L'application passe par le dialogue admin macOS.
+  ipcMain.handle('debloat:info', async () => {
+    try {
+      return { ok: true, levels: debloat.describeLevels(), status: await debloat.getStatus(getDebloatScript()),
+               touchId: await getTouchIdInfo() };
+    } catch (err) {
+      console.error(err.message);
+      return { ok: false, levels: debloat.describeLevels(), error: err.message };
+    }
+  });
+  ipcMain.handle('debloat:touchid', async (_, { action }) => {
+    if (action !== 'enable' && action !== 'disable') return { ok: false, output: 'Action inconnue' };
+    try {
+      const res = await debloat.setTouchIdMode(action, getDebloatScript(), os.userInfo().username);
+      return { ...res, touchId: await getTouchIdInfo() };
+    } catch (err) {
+      console.error(err.message);
+      return { ok: false, cancelled: false, output: err.message, touchId: await getTouchIdInfo() };
+    }
+  });
+  ipcMain.handle('debloat:preview', async (_, { level }) => {
+    try {
+      return { ok: true, output: await debloat.previewLevel(getDebloatScript(), level) };
+    } catch (err) {
+      console.error(err.message);
+      return { ok: false, output: err.message };
+    }
+  });
+  ipcMain.handle('debloat:apply', async (_, { level }) => {
+    const def = typeof level === 'string' && Object.hasOwn(debloat.LEVELS, level) ? debloat.LEVELS[level] : null;
+    if (!def) return { ok: false, cancelled: false, output: '[debloat] Niveau inconnu' };
+    try {
+      return await levelflow.runLevel(level, def, levelDeps());
+    } catch (err) {
+      logger.error('[debloat] ' + err.message);
+      return { ok: false, cancelled: false, output: err.message };
+    }
+  });
+  // ── Mode LLM : fermer les apps inutiles (fermeture douce, jamais de kill) ─────
+  // Aucun nom d'app ne vient du renderer : la liste est calculée ici puis confirmée.
+  // Liste dynamique « Garder » : les apps candidates ouvertes maintenant, avec leur état.
+  ipcMain.handle('llm:keepView', async () => {
+    try { return { ok: true, ...(await keepView()) }; }
+    catch (err) { logger.error(err.message); return { ok: false, error: err.message }; }
+  });
+  ipcMain.handle('llm:setKeep', async (_, { bundleId, keep } = {}) => {
+    try {
+      if (typeof bundleId !== 'string' || !llmapps.BUNDLE_ID_RE.test(bundleId) || typeof keep !== 'boolean') {
+        throw new Error('[llmapps] Paramètres invalides');
+      }
+      // Seule une app affichée (donc ouverte et candidate) peut être modifiée ; Finder et
+      // MacMonitor sont verrouillés.
+      const row = (await keepView()).rows.find(r => r.bundleId === bundleId);
+      if (!row) throw new Error('[llmapps] App inconnue ou plus ouverte');
+      if (row.locked) throw new Error('[llmapps] ' + row.name + ' est toujours gardée');
+      await saveConfigKey('llmKeepApps', llmapps.updateKeepList(loadConfig().llmKeepApps, row, keep));
+      logger.info(`[llmapps] ${row.name} : ${keep ? 'gardée' : 'à fermer'}`);
+      return { ok: true, ...(await keepView()) };
+    } catch (err) { logger.error(err.message); return { ok: false, error: err.message }; }
+  });
+  ipcMain.handle('llm:close', async () => {
+    try {
+      const toClose = await listAppsToClose();
+      if (toClose.length === 0) return { ok: true, message: 'Aucune app à fermer.' };
+      const confirm = await dialog.showMessageBox({
+        type: 'warning', buttons: ['Annuler', 'Fermer ces apps'], defaultId: 0, cancelId: 0,
+        message: `Fermer ${toClose.length} app(s) pour libérer de la RAM ?`,
+        detail: describeApps(toClose)
+              + '\n\nFermeture douce : une app avec un document non enregistré vous le demandera et restera ouverte.',
+      });
+      if (confirm.response !== 1) return { ok: false, cancelled: true, message: 'Annulé' };
+      return { ok: true, message: await closeUselessApps(toClose) };
+    } catch (err) { console.error(err.message); return { ok: false, message: err.message }; }
+  });
+  ipcMain.handle('llm:reopen', async () => {
+    const apps = llmClosedApps; llmClosedApps = [];
+    const daemons = llmStoppedDaemons; llmStoppedDaemons = [];
+    llmModeActive = false; // les règles automatiques (Insync…) reprennent
+    // Démons d'abord : l'app (Insync) s'attend à trouver son démon au lancement.
+    const failed = await debloat.startCompanionDaemons(daemons);
+    await llmapps.reopenApps(apps);
+    logger.info(`[llmapps] rouvertes: ${apps.map(a => a.name).join(', ') || '—'} ; démons non relancés: ${failed.join(', ') || '—'}`);
+    return { ok: failed.length === 0, message: `${apps.length} app(s) rouverte(s).`
+      + (failed.length ? ` Démons NON relancés : ${failed.join(', ')} (ils reviendront au redémarrage du Mac).` : '') };
+  });
   ipcMain.handle('tm:purge', () => {
     const { timemachinePurge } = loadConfig();
     purgeTimemachineSnapshots(
@@ -971,6 +1188,8 @@ function refreshTrayVisual() {
 }
 
 app.whenReady().then(() => {
+  logger.init(app.getPath('logs')); // ~/Library/Logs/mac-monitor/macmonitor.log
+  logger.info('[main] MacMonitor ' + app.getVersion() + ' démarré');
   ensureScheduleFile();
 
   // Hide from the Dock — this is a pure menubar app
@@ -984,6 +1203,9 @@ app.whenReady().then(() => {
 
   tray = new Tray(createBarsIcon(0, 'normal'));
   tray.setToolTip('MacMonitor — chargement…');
+
+  // Caféinate activé par défaut au lancement de l'app.
+  setCaffeinate(true);
 
   // Panneau unique : n'importe quel clic (gauche ou droit) ouvre/ferme le popover.
   // Toutes les fonctions de l'app vivent désormais dans ce panneau.
@@ -1032,6 +1254,13 @@ app.on('before-quit', () => {
     powerSaveBlocker.stop(caffeinateBlockerId);
     caffeinateBlockerId = null;
   }
+  // Mode LLM en cours : on relance les démons arrêtés (isdaemon), sinon la synchro
+  // resterait coupée jusqu'au redémarrage du Mac. Synchrone : before-quit n'attend pas.
+  for (const [cmd, args] of debloat.companionStartCommands(llmStoppedDaemons)) {
+    const r = spawnSync(cmd, args, { timeout: 5000 });
+    if (r.status !== 0) logger.error(`[main] Relance démon à la fermeture: ${String(r.stderr || r.error?.message || '').trim()}`);
+  }
+  llmStoppedDaemons = [];
 });
 
 app.on('window-all-closed', () => {

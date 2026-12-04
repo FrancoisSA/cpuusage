@@ -37,6 +37,7 @@
     <button class="tab" data-tab="processes">Processus</button>
     <button class="tab" data-tab="focus">Focus</button>
     <button class="tab" data-tab="scheduler">Planning</button>
+    <button class="tab" data-tab="debloat">Debloat</button>
   </nav>
 
   <!-- ── Panels ─────────────────────────────────────────── -->
@@ -126,6 +127,35 @@
       <div class="sched-foot">
         <button class="btn-link" id="btn-purge-tm">Purger les snapshots (Touch ID)</button>
         <button class="btn-link" id="btn-open-sched">Modifier schedule.json →</button>
+      </div>
+    </section>
+
+
+    <!-- Debloat : services Apple inutiles (mac-os-debloat) -->
+    <section id="tab-debloat" class="panel">
+      <pre class="db-output" id="db-output" hidden></pre>
+      <div class="tm-block" id="db-status"><div class="empty-msg">Chargement…</div></div>
+      <div class="db-level" id="db-touchid">
+        <div class="db-head">
+          <span class="db-title" id="db-touchid-title">Touch ID</span>
+          <div class="db-actions"><button class="btn-sm btn-ghost" id="db-touchid-btn">Activer</button></div>
+        </div>
+        <div class="db-desc" id="db-touchid-desc"></div>
+      </div>
+      <div class="db-levels" id="db-levels"></div>
+      <div class="db-level" id="llm-card">
+        <div class="db-head">
+          <span class="db-title">Mode LLM : fermer les apps inutiles</span>
+          <div class="db-actions">
+            <button class="btn-sm btn-primary" id="llm-close">Fermer</button>
+            <button class="btn-sm btn-ghost" id="llm-reopen">Rouvrir</button>
+          </div>
+        </div>
+        <div class="db-desc">Apps ouvertes : les cases <b>cochées</b> seront fermées par « Fermer » et par Total. Décochez une app pour la garder ; le choix est enregistré.</div>
+        <div class="llm-list" id="llm-list"><div class="empty-msg">Chargement…</div></div>
+      </div>
+      <div class="sched-foot">
+        <button class="btn-link" id="db-refresh">Actualiser l'état</button>
       </div>
     </section>
 
